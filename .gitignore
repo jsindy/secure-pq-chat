@@ -1,4 +1,6 @@
 # Built binaries.
+/secure-pq-chat
+/go/go
 /tailcat
 /tailcat-go
 /derp-fixture

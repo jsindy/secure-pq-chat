@@ -1,7 +1,7 @@
 This project includes code derived from tailscale/tailcat
 (https://github.com/tailscale/tailcat), specifically files bearing the
 "Copyright (c) Tailscale Inc & contributors" / "SPDX-License-Identifier: BSD-3-Clause"
-header (including transport.go, auth.go, history.go, hub.go, main.go, and chat_test.go).
+header (including go/transport.go, go/auth.go, go/history.go, go/hub.go, go/main.go, and go/chat_test.go).
 
 Those portions remain subject to the following BSD 3-Clause License:
 

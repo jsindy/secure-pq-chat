@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Project guidance for AI agents working on `tailcat` (post-quantum P2P IRC chat).
+Project guidance for AI agents working on `secure-pq-chat` (post-quantum P2P terminal chat).
 
 ## Core Principles
 
@@ -14,14 +14,14 @@ Project guidance for AI agents working on `tailcat` (post-quantum P2P IRC chat).
    - Use only the standard library, POSIX/VT100 primitives, and dependencies already present in the repository.
 
 3. **Maintain security invariants**
-   - Preserve mandatory TLS 1.3 hybrid post-quantum key exchange (`X25519MLKEM768`) and host certificate pinning.
+   - Preserve mandatory TLS 1.3 hybrid post-quantum key exchange (`X25519MLKEM768`), pinned ephemeral host certificates, and E2EE PQ direct messages (`X25519 + ML-KEM-768` + `AES-256-GCM`).
    - Never weaken authentication, rate limiting, secret file permission checks, or memory zeroization (`OPENSSL_cleanse` / `zeroBytes`).
    - Always sanitize untrusted remote input (nicks, messages, errors) so peers cannot inject control characters or terminal escape sequences.
    - Keep C code completely warning-free under `-std=c17 -Wall -Wextra -Wconversion -Werror`.
 
 4. **Implement every change in both C and Go**
-   - Keep the native C (`c/`) and Go (root `*.go`) editions in lockstep for all features, CLI flags, UI behavior, and protocol handling.
-   - Preserve 100% wire compatibility between C and Go hosts and clients (`tc3.` invites and framing).
+   - Keep the native C (`c/`) and Go (`go/`) editions in lockstep for all features, CLI flags, UI behavior, and protocol handling.
+   - Preserve 100% wire compatibility between C (`c/`) and Go (`go/`) hosts and clients (`tc3.` invites, binary framing, P2P UDP hole punching, and PQ E2EE DMs).
    - Activate interactive terminal UI/color only on real TTYs so non-TTY/piped I/O remains plain text and script-compatible.
 
 ## Required Verification
@@ -32,7 +32,7 @@ Before committing changes, verify both editions and cross-implementation interop
 # Go
 go vet ./...
 go test -race ./...
-go build -o /tmp/v3-go .
+go build -o /tmp/v3-go ./go
 go build -o /tmp/v3-fixture ./tests/derpfixture
 
 # C (macOS Homebrew paths; omit overrides if pkg-config/system libs are used)

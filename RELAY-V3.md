@@ -7,7 +7,7 @@ Wire format: ASCII `tc3.` plus 144 characters of unpadded base64url. The decoded
 
 ## Quick start
 
-Build Go with `go build -o tailcat-go .`; build native C using [its build guide](c/README.md). Either binary can host or join:
+Build Go with `go build -o tailcat-go ./go`; build native C using [its build guide](c/README.md). Either binary can host or join:
 
 ```sh
 ./tailcat-go host
@@ -24,7 +24,7 @@ Public relay service can retain connection metadata such as IP addresses. This i
 
 Build the Go executable and the test-only loopback relay from this directory:
 
-    go build -o /tmp/tailcat-go .
+    go build -o /tmp/tailcat-go ./go
     go build -o /tmp/tailcat-derp-fixture ./tests/derpfixture
     make -C c
     python3 tests/relay_matrix.py /tmp/tailcat-derp-fixture ./c/tailcat-c /tmp/tailcat-go

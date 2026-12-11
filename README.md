@@ -18,7 +18,7 @@ Minimal, auditable **post-quantum peer-to-peer terminal chat** with wire-compati
 **Go edition** (Go 1.24+ / toolchain in `go.mod`):
 
 ```sh
-go build -o secure-pq-chat .
+go build -o secure-pq-chat ./go
 ```
 
 **Native C edition** (OpenSSL 3.5+, libsodium, json-c, libcurl — see [c/README.md](c/README.md)):
@@ -139,7 +139,7 @@ make -C c OPENSSL_PREFIX="$(brew --prefix openssl@3)" SODIUM_PREFIX="$(brew --pr
 python3 c/test.py ./c/tailcat-c "$(brew --prefix openssl@3)/bin/openssl"
 
 # Cross-implementation C <-> Go relay interoperability tests
-go build -o /tmp/v3-go .
+go build -o /tmp/v3-go ./go
 go build -o /tmp/v3-fixture ./tests/derpfixture
 python3 tests/relay_matrix.py /tmp/v3-fixture ./c/tailcat-c /tmp/v3-go
 python3 tests/relay_matrix.py /tmp/v3-fixture /tmp/v3-go ./c/tailcat-c
@@ -150,16 +150,26 @@ rm -f /tmp/v3-go /tmp/v3-fixture
 
 ## Repository Layout
 
+The Go and native C17 implementations live side by side in [`go/`](go/) and [`c/`](c/) with full wire parity:
+
 ```text
-relay_*.go        Go v3 relay transport, TLS 1.3 X25519MLKEM768, UDP P2P hole punching, room hub
-dm_crypto.go      Go PQ E2EE DM protocol (X25519 + ML-KEM-768 + AES-256-GCM + SAS)
-tui.go            Go IRC-style split terminal UI with #general/DM tabs
-auth.go           Join credentials, hidden prompts, and protected secret file loading
-history.go        Bounded in-memory replay and encrypted host archive with retention pruning
-main.go           CLI entrypoint (plus legacy Go WireGuard room mode in transport.go / hub.go)
-c/                Standalone native C17 implementation with full wire parity
+go/               Go implementation
+  relay_*.go        v3 relay transport, TLS 1.3 X25519MLKEM768, UDP P2P hole punching, room hub
+  dm_crypto.go      PQ E2EE DM protocol (X25519 + ML-KEM-768 + AES-256-GCM + SAS)
+  tui.go            IRC-style split terminal UI with #general and DM tabs
+  auth.go           Join credentials, hidden prompts, and protected secret file loading
+  history.go        Bounded in-memory replay and encrypted host archive with retention pruning
+  main.go           CLI entrypoint (plus legacy Go WireGuard room mode in transport.go / hub.go)
+
+c/                Standalone native C17 implementation
+  relay_*.{c,h}     v3 relay transport, TLS 1.3 X25519MLKEM768, UDP P2P hole punching
+  dm_crypto.{c,h}   PQ E2EE DM protocol (X25519 + ML-KEM-768 + AES-256-GCM + SAS)
+  history.{c,h}     Bounded in-memory replay and encrypted host archive with retention pruning
+  tailcat.c         CLI entrypoint, room server/client, and IRC-style terminal UI
+  Makefile, test.py Native build and verification harness
+
 tests/            Loopback DERP fixture and C <-> Go interoperability test matrix
-RELAY-V3.md       v3 private invite and relay wire protocol documentation
+RELAY-V3.md       v3 private invite and relay wire protocol specification
 ```
 
 ## License
