@@ -37,10 +37,10 @@ go build -o /tmp/v3-fixture ./tests/derpfixture
 
 # C (macOS Homebrew paths; omit overrides if pkg-config/system libs are used)
 make -C c OPENSSL_PREFIX="$(brew --prefix openssl@3)" SODIUM_PREFIX="$(brew --prefix libsodium)" JSONC_PREFIX="$(brew --prefix json-c)"
-python3 c/test.py ./c/tailcat-c "$(brew --prefix openssl@3)/bin/openssl"
+python3 c/test.py ./c/secure-pq-chat-c "$(brew --prefix openssl@3)/bin/openssl"
 
 # Cross-implementation C <-> Go relay tests
-python3 tests/relay_matrix.py /tmp/v3-fixture ./c/tailcat-c /tmp/v3-go
-python3 tests/relay_matrix.py /tmp/v3-fixture /tmp/v3-go ./c/tailcat-c
+python3 tests/relay_matrix.py /tmp/v3-fixture ./c/secure-pq-chat-c /tmp/v3-go
+python3 tests/relay_matrix.py /tmp/v3-fixture /tmp/v3-go ./c/secure-pq-chat-c
 rm -f /tmp/v3-go /tmp/v3-fixture
 ```

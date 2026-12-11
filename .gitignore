@@ -1,11 +1,11 @@
 # Built binaries.
 /secure-pq-chat
 /go/go
+/c/secure-pq-chat-c
+/c/tailcat-c
 /tailcat
 /tailcat-go
 /derp-fixture
-/c/tailcat-c
-/cmd/tailcat/tailcat
 
 # GoReleaser output.
 /dist
@@ -17,5 +17,5 @@
 *.test
 *.out
 
-# libtailcat build output (see cmd/libtailcat/README.md).
+# Build output.
 /build

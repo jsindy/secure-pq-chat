@@ -54,10 +54,10 @@ func main() {
 	flagGenHistoryKey := flag.String("gen-history-key", "", "generate a new 256-bit history key file (chmod 0600) at path and exit")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage:\n  tailcat host [flags]                              Start relay chat and print a private invite\n  tailcat join [flags]                              Join with an invite and separate password\n\nLegacy WireGuard mode:\n")
-		fmt.Fprintf(os.Stderr, "  tailcat -server-name <name> [flags]              Host a PQ-encrypted authenticated chat room\n")
-		fmt.Fprintf(os.Stderr, "  tailcat -join -server-name <name> [flags]        Join a room (hidden prompts for invite and password)\n")
-		fmt.Fprintf(os.Stderr, "  tailcat -gen-history-key <path>                  Generate a separate 256-bit host history key (0600)\n\n")
+		fmt.Fprintf(os.Stderr, "Usage:\n  secure-pq-chat host [flags]                       Start relay chat and print a private invite\n  secure-pq-chat join [flags]                       Join with an invite and separate password\n\nLegacy WireGuard mode:\n")
+		fmt.Fprintf(os.Stderr, "  secure-pq-chat -server-name <name> [flags]       Host a PQ-encrypted authenticated chat room\n")
+		fmt.Fprintf(os.Stderr, "  secure-pq-chat -join -server-name <name> [flags] Join a room (hidden prompts for invite and password)\n")
+		fmt.Fprintf(os.Stderr, "  secure-pq-chat -gen-history-key <path>           Generate a separate 256-bit host history key (0600)\n\n")
 		fmt.Fprintf(os.Stderr, "Passwords and history unlock passphrases are never accepted as CLI arguments,\n")
 		fmt.Fprintf(os.Stderr, "environment variables, or embedded in invites.\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
@@ -305,7 +305,7 @@ func runHost(ctx context.Context, nick, serverName string, password []byte, hist
 	}
 	fmt.Printf("invite:     %s\n\n", invite)
 	fmt.Printf("share the invite, server name, and room password out-of-band (password is NOT in invite):\n")
-	fmt.Printf("  tailcat -join -server-name %s -nick <name>\n\n", serverName)
+	fmt.Printf("  secure-pq-chat -join -server-name %s -nick <name>\n\n", serverName)
 	fmt.Printf("type /help for IRC commands.\n")
 
 	localConn := hub.AttachLocal(srv.PublicKey())

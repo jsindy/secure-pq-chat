@@ -7,16 +7,16 @@ Wire format: ASCII `tc3.` plus 144 characters of unpadded base64url. The decoded
 
 ## Quick start
 
-Build Go with `go build -o tailcat-go ./go`; build native C using [its build guide](c/README.md). Either binary can host or join:
+Build Go with `go build -o secure-pq-chat ./go`; build native C using [its build guide](c/README.md). Either binary can host or join:
 
 ```sh
-./tailcat-go host
-./tailcat-c join --nick bob
+./secure-pq-chat host
+./c/secure-pq-chat-c join --nick bob
 ```
 
-The host prompts for a room join passphrase and prints a private invite. The client prompts separately for the invite and join passphrase. Share the invite and password privately; clients don't need the host address, server name, or history credentials. This relay mode uses outbound HTTPS and relays all traffic; it does not attempt a direct connection. An old Go invite is not a v3 invite.
+The host prompts for a room join passphrase and prints a private invite. The client prompts separately for the invite and join passphrase. Share the invite and password privately; clients don't need the host address, server name, or history credentials. Peers bootstrap over outbound HTTPS DERP relays and automatically attempt dual-stack IPv4/IPv6 UDP P2P hole punching, falling back to the encrypted relay if NAT traversal is blocked. An old Go invite is not a v3 invite.
 
-To retain host history, generate a 256-bit key (`./tailcat-c keygen keys/history.key` or `./tailcat-go -gen-history-key keys/history.key`), keep the key outside the archive's directory, and host with `--history-file logs/room.enc --history-key-file keys/history.key`. Both C and Go hosts default to `--retention 7d` (accepts `Nd`, `Nh`, `Nm`, `Ns`, or `0` to disable history) and prune expired records automatically. The history unlock passphrase must differ from the join passphrase. History formats are native to each edition; protect key and password backups separately. Clients receive bounded public-room history after authentication but do not save messages themselves. A running host can read room messages, and participants can copy their display.
+To retain host history, generate a 256-bit key (`./c/secure-pq-chat-c keygen keys/history.key` or `./secure-pq-chat -gen-history-key keys/history.key`), keep the key outside the archive's directory, and host with `--history-file logs/room.enc --history-key-file keys/history.key`. Both C and Go hosts default to `--retention 7d` (accepts `Nd`, `Nh`, `Nm`, `Ns`, or `0` to disable history) and prune expired records automatically. The history unlock passphrase must differ from the join passphrase. History formats are native to each edition; protect key and password backups separately. Clients receive bounded public-room history after authentication but do not save messages themselves. A running host can read room messages, and participants can copy their display.
 
 Public relay service can retain connection metadata such as IP addresses. This is distinct from encrypted message content and encrypted host history. Public relays are rate-limited, with no uptime guarantee. [Upstream Tailcat FAQ](https://tailscale.com/tailcat). For a controlled relay, `--relay-map` and optionally `--relay-ca-file` configure a trusted map. Use the same map at both ends; use `--region` on the host when needed. Credentials can be provided using private 0600 files for automation, never as literal arguments.
 
@@ -24,11 +24,11 @@ Public relay service can retain connection metadata such as IP addresses. This i
 
 Build the Go executable and the test-only loopback relay from this directory:
 
-    go build -o /tmp/tailcat-go ./go
-    go build -o /tmp/tailcat-derp-fixture ./tests/derpfixture
+    go build -o /tmp/v3-go ./go
+    go build -o /tmp/v3-fixture ./tests/derpfixture
     make -C c
-    python3 tests/relay_matrix.py /tmp/tailcat-derp-fixture ./c/tailcat-c /tmp/tailcat-go
-    python3 tests/relay_matrix.py /tmp/tailcat-derp-fixture /tmp/tailcat-go ./c/tailcat-c
+    python3 tests/relay_matrix.py /tmp/v3-fixture ./c/secure-pq-chat-c /tmp/v3-go
+    python3 tests/relay_matrix.py /tmp/v3-fixture /tmp/v3-go ./c/secure-pq-chat-c
 
 Set `OPENSSL` to the path of an OpenSSL 3 command if the command on
 `PATH` cannot make the fixture certificate. These tests use synthetic data and

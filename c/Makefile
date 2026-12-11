@@ -34,10 +34,10 @@ CURL_LIBS ?= -lcurl
 SOURCES = tailcat.c dm_crypto.c history.c relay_derp.c relay_invite.c relay_map.c relay_mux.c relay_p2p.c relay_stream.c relay_tls.c
 HEADERS = dm_crypto.h history.h relay_derp.h relay_invite.h relay_map.h relay_mux.h relay_p2p.h relay_stream.h relay_tls.h
 
-tailcat-c: $(SOURCES) $(HEADERS)
+secure-pq-chat-c: $(SOURCES) $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -pthread -o $@ $(SOURCES) $(OPENSSL_LIBS) $(SODIUM_LIBS) $(JSONC_LIBS) $(CURL_LIBS)
 
 .PHONY: clean
 clean:
-	rm -f tailcat-c
+	rm -f secure-pq-chat-c
 

@@ -889,7 +889,7 @@ func (h *chatHub) appendHistoryLocked(rec historyRecord) {
 	h.mu.Lock()
 	if err != nil && time.Since(h.historyWarn) >= time.Minute {
 		h.historyWarn = time.Now()
-		log.Printf("Tailcat: encrypted history persistence needs attention: %v", err)
+		log.Printf("secure-pq-chat: encrypted history persistence needs attention: %v", err)
 	}
 }
 

@@ -2,6 +2,8 @@
 
 Minimal, auditable **post-quantum peer-to-peer terminal chat** with wire-compatible **Go** and standalone **native C17** implementations. No accounts, no central control plane, and no open firewall ports.
 
+Originally forked from [tailscale/tailcat](https://github.com/tailscale/tailcat), `secure-pq-chat` builds on its zero-config DERP relay and NAT-traversal foundation to deliver a standalone post-quantum chat protocol, end-to-end encrypted direct messages, an IRC-style terminal UI, and a wire-compatible native C17 edition.
+
 ## Highlights
 
 - **Mandatory Post-Quantum Transport**: Every connection enforces TLS 1.3 with hybrid **X25519MLKEM768** key exchange and pins the host's ephemeral Ed25519 leaf certificate SHA-256 digest inside the invite token. Non-PQ handshakes and certificate mismatches are rejected unconditionally.
@@ -41,7 +43,7 @@ Either the Go binary or the C binary can host:
 ```sh
 ./secure-pq-chat host
 # or:
-./c/tailcat-c host
+./c/secure-pq-chat-c host
 ```
 
 You will be prompted (hidden input) for a room join password (at least 16 characters). The host prints a private `tc3.` invite token — share the invite and join password out-of-band.
@@ -53,7 +55,7 @@ Any Go or C client can join any Go or C host:
 ```sh
 ./secure-pq-chat join --nick alice
 # or:
-./c/tailcat-c join --nick bob
+./c/secure-pq-chat-c join --nick bob
 ```
 
 You will be prompted separately (hidden input) for the `tc3.` invite token and the room join password.
@@ -107,7 +109,7 @@ Generate a 256-bit history key in a separate private directory from the archive:
 umask 077
 mkdir -p keys logs
 ./secure-pq-chat -gen-history-key keys/history.key
-# or: ./c/tailcat-c keygen keys/history.key
+# or: ./c/secure-pq-chat-c keygen keys/history.key
 
 ./secure-pq-chat host \
   --retention 7d \
@@ -136,13 +138,13 @@ go test -race ./...
 
 # Native C unit & TLS/history tests
 make -C c OPENSSL_PREFIX="$(brew --prefix openssl@3)" SODIUM_PREFIX="$(brew --prefix libsodium)" JSONC_PREFIX="$(brew --prefix json-c)"
-python3 c/test.py ./c/tailcat-c "$(brew --prefix openssl@3)/bin/openssl"
+python3 c/test.py ./c/secure-pq-chat-c "$(brew --prefix openssl@3)/bin/openssl"
 
 # Cross-implementation C <-> Go relay interoperability tests
 go build -o /tmp/v3-go ./go
 go build -o /tmp/v3-fixture ./tests/derpfixture
-python3 tests/relay_matrix.py /tmp/v3-fixture ./c/tailcat-c /tmp/v3-go
-python3 tests/relay_matrix.py /tmp/v3-fixture /tmp/v3-go ./c/tailcat-c
+python3 tests/relay_matrix.py /tmp/v3-fixture ./c/secure-pq-chat-c /tmp/v3-go
+python3 tests/relay_matrix.py /tmp/v3-fixture /tmp/v3-go ./c/secure-pq-chat-c
 rm -f /tmp/v3-go /tmp/v3-fixture
 ```
 

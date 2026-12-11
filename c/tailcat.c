@@ -2061,9 +2061,9 @@ int main(int argc, char **argv) {
     if (argc>=2 && strcmp(argv[1],"host")==0) return run_relay_cli(argc,argv,1);
     if (argc>=2 && strcmp(argv[1],"join")==0) return run_relay_cli(argc,argv,0);
     fprintf(stderr, "usage:\n"
-                    "  tailcat-c host [--retention 7d] [--history-file path --history-key-file path]\n"
-                    "  tailcat-c join [--nick nick]\n"
-                    "  tailcat keygen OWNER_KEY\n");
+                    "  secure-pq-chat-c host [--retention 7d] [--history-file path --history-key-file path]\n"
+                    "  secure-pq-chat-c join [--nick nick]\n"
+                    "  secure-pq-chat-c keygen OWNER_KEY\n");
     return 2;
 }
 /* END TAILCAT C */
