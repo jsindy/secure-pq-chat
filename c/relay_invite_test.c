@@ -3,7 +3,7 @@
 #include <string.h>
 int main(void) {
     if(sodium_init()<0)return 1;
-    const char wire[]="tc3.AwAAKgAAAABlU_8QAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g";
+    const char wire[]="tc4.BAAAKgAAAABlU_8QAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g";
     char out[TC_RELAY_INVITE_CHARS+1];
     tc_relay_invite i={0},got;
     i.region=42;i.expires=1700003600;

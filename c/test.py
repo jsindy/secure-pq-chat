@@ -1,48 +1,56 @@
 from pathlib import Path
-import os, select, socket, subprocess, sys, tempfile
+import os, stat, subprocess, sys, tempfile
+
+if len(sys.argv) < 2:
+    raise SystemExit("usage: test.py C_BIN [OPENSSL]")
+
 b = str(Path(sys.argv[1]).resolve())
-openssl = sys.argv[2]
 os.umask(0o077)
+
 def run(args, **kwargs):
     return subprocess.run(args, capture_output=True, timeout=15, **kwargs)
-with tempfile.TemporaryDirectory(prefix="tailcat-c-test.") as tmp:
-    d=Path(tmp); client=d/"client"; client.mkdir(); keys=d/"keys"; keys.mkdir(); logs=d/"logs"; logs.mkdir()
-    cert=keys/"cert.pem"; tlskey=keys/"tls.key"; owner=keys/"owner.key"; pw=keys/"join"; bad=keys/"other"; unlock=keys/"unlock"
-    pw.write_text("synthetic correct join passphrase\n")
-    bad.write_text("synthetic not the join passphrase\n")
-    unlock.write_text("synthetic distinct log phrase\n")
-    assert run([b,"keygen",str(owner)]).returncode == 0
-    c=run([openssl,"req","-x509","-nodes","-newkey","rsa:2048","-days","1","-subj","/CN=tailcat.test","-addext","subjectAltName=DNS:tailcat.test","-keyout",str(tlskey),"-out",str(cert)])
-    assert c.returncode == 0, c.stderr
-    sock=socket.socket(); sock.bind(("127.0.0.1",0)); port=str(sock.getsockname()[1]); sock.close()
-    archive=logs/"room.enc"
-    host_args=[b,"direct-host",port,"my-room",str(pw),str(cert),str(tlskey),str(archive),str(owner),str(unlock)]
-    env={**os.environ,"TAILCAT_BIND_IP":"127.0.0.1"}
-    def start():
-        hp=subprocess.Popen(host_args,cwd=logs,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
-        if not select.select([hp.stderr],[],[],10)[0] or b"listening" not in hp.stderr.readline():
-            hp.kill(); raise RuntimeError("local TCP host failed to start")
-        return hp
-    def join(input=b"", room="my-room", pwfile=pw, name="tailcat.test"):
-        return run([b,"direct-join","127.0.0.1",port,name,room,"bob",str(pwfile),str(cert)],input=input,cwd=client)
-    host=start()
-    try:
-        r=join(b"TAILCAT_C_INTEGRATION_MARKER\n")
-        assert r.returncode == 0 and b"TAILCAT_C_INTEGRATION_MARKER" in r.stdout,(r.returncode,r.stdout,r.stderr)
-        for options in ({"room":"wrong-room"},{"pwfile":bad},{"name":"other.test"}):
-            r=join(**options)
-            assert r.returncode != 0 and b"TAILCAT_C_INTEGRATION_MARKER" not in r.stdout,options
-        r=run([openssl,"s_client","-connect",f"127.0.0.1:{port}","-tls1_3","-groups","X25519","-CAfile",str(cert),"-verify_return_error"],input=b"")
-        assert r.returncode != 0,(r.stdout,r.stderr)
-    finally:
-        host.terminate(); host.wait(timeout=5); host.stderr.close()
-    assert b"TAILCAT_C_INTEGRATION_MARKER" not in archive.read_bytes()
-    host=start()
-    try:
-        r=join()
-        assert r.returncode == 0 and b"TAILCAT_C_INTEGRATION_MARKER" in r.stdout,(r.returncode,r.stdout,r.stderr)
-        assert not list(client.iterdir()), "client created a file"
-    finally:
-        host.terminate(); host.wait(timeout=5); host.stderr.close()
-print("C hybrid-only handshake, certificate identity, name/password gates, disk ciphertext, restart replay and client no-files checks passed.")
 
+with tempfile.TemporaryDirectory(prefix="tailcat-c-v4-test.") as tmp:
+    d = Path(tmp)
+    # 1. keygen-id creates 0600 file, refuses overwrite, prints 64-char hex Ed25519 pubkey
+    id_file = d / "alice.id"
+    r = run([b, "keygen-id", str(id_file)])
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    pub_hex = r.stdout.decode().strip()
+    assert len(pub_hex) == 64 and all(c in "0123456789abcdef" for c in pub_hex), pub_hex
+    mode = stat.S_IMODE(id_file.stat().st_mode)
+    assert mode == 0o600, oct(mode)
+    r2 = run([b, "keygen-id", str(id_file)])
+    assert r2.returncode != 0, "keygen-id must refuse overwriting existing file"
+
+    # 2. join without --nick in non-TTY must fail closed (no OS username lookup)
+    r = run([b, "join"], input=b"")
+    assert r.returncode != 0 and b"--nick" in r.stderr, (r.returncode, r.stderr)
+
+    # 3. insecure 0644 secret/identity/trusted-peers files must be rejected fail-closed
+    bad_id = d / "bad.id"
+    bad_id.write_bytes(id_file.read_bytes())
+    os.chmod(bad_id, 0o644)
+    r = run([b, "join", "--nick", "alice", "--identity-file", str(bad_id)], input=b"")
+    assert r.returncode != 0, "world-readable identity file accepted"
+
+    bad_tp = d / "bad.peers"
+    bad_tp.write_text(pub_hex + "\n")
+    os.chmod(bad_tp, 0o644)
+    r = run([b, "join", "--nick", "alice", "--trusted-peers", str(bad_tp)], input=b"")
+    assert r.returncode != 0, "world-readable trusted-peers file accepted"
+
+    # 4. compile & run C tc4 invite unit vector test
+    c_dir = Path(__file__).resolve().parent
+    inv_bin = d / "relay_invite_test"
+    sodium_prefix = subprocess.run(["brew", "--prefix", "libsodium"], capture_output=True, text=True).stdout.strip()
+    cc_cmd = ["cc", "-std=c17", "-Wall", "-Wextra", "-Wconversion", "-Werror",
+              str(c_dir / "relay_invite_test.c"), str(c_dir / "relay_invite.c"),
+              "-o", str(inv_bin), "-lsodium"]
+    if sodium_prefix:
+        cc_cmd = cc_cmd[:6] + [f"-I{sodium_prefix}/include", f"-L{sodium_prefix}/lib"] + cc_cmd[6:]
+    rc = run(cc_cmd)
+    assert rc.returncode == 0, rc.stderr
+    assert run([str(inv_bin)]).returncode == 0
+
+print("C v4 unit & fail-closed checks passed: keygen-id, no-OS-nick gate, 0600 enforcement, tc4 invite vectors.")

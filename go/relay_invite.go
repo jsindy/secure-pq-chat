@@ -10,7 +10,8 @@ import (
 )
 
 const (
-	relayInvitePrefix    = "tc3."
+	relayInvitePrefix    = "tc4."
+	relayInviteVersion   = 4
 	relayInviteBytes     = 108
 	relayInviteChars     = len(relayInvitePrefix) + 144
 	relayInviteMaxFuture = uint64(7*24*60*60 + 300)
@@ -38,7 +39,7 @@ func (i relayInvite) encode(now time.Time) (string, error) {
 	}
 	var b [relayInviteBytes]byte
 	defer zeroBytes(b[:])
-	b[0] = 3
+	b[0] = relayInviteVersion
 	binary.BigEndian.PutUint16(b[2:4], i.Region)
 	binary.BigEndian.PutUint64(b[4:12], i.Expires)
 	copy(b[12:44], i.HostKey[:])
@@ -56,7 +57,7 @@ func parseRelayInvite(s string, now time.Time) (relayInvite, error) {
 	var b [relayInviteBytes]byte
 	defer zeroBytes(b[:])
 	n, e := base64.RawURLEncoding.Strict().Decode(b[:], []byte(s[len(relayInvitePrefix):]))
-	if e != nil || n != len(b) || b[0] != 3 || b[1] != 0 {
+	if e != nil || n != len(b) || b[0] != relayInviteVersion || b[1] != 0 {
 		return i, bad
 	}
 	i.Region = binary.BigEndian.Uint16(b[2:4])

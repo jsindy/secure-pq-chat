@@ -85,3 +85,9 @@ int tc_relay_tls_is_hybrid(SSL *ssl){
     return name&&strcmp(name,"X25519MLKEM768")==0;
 }
 
+int tc_relay_tls_export_p2p_key(SSL *ssl, uint8_t out[32]){
+    static const char label[] = "EXPORTER-tailcat-v4-p2p";
+    if(!ssl||!out||!tc_relay_tls_is_hybrid(ssl))return -1;
+    return SSL_export_keying_material(ssl, out, 32, label, sizeof(label)-1u, NULL, 0, 0)==1 ? 0 : -1;
+}
+

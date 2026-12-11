@@ -27,7 +27,9 @@
 #endif
 typedef struct { int fd; uint8_t peer[32]; } mux_pending;
 typedef struct { uint8_t peer[32]; uint64_t cid; int used; } mux_tomb;
-typedef struct { uint8_t peer[32]; int used; int is_p2p; char addr[80]; } mux_p2p_st;
+typedef struct { uint8_t peer[32]; int used; int is_p2p; } mux_p2p_st;
+typedef struct { uint8_t peer[32]; uint8_t key[32]; } mux_p2p_en;
+typedef struct { uint8_t peer[32]; uint8_t data[TC_P2P_MAX_CAND_PAYLOAD]; size_t len; } mux_p2p_cand;
 typedef struct { uint8_t pkt[TC_RELAY_STREAM_MAX_PACKET]; size_t len; int ok; } synack_probe;
 typedef struct {
     tc_relay_mux *mux; tc_relay_stream stream;
@@ -37,11 +39,13 @@ typedef struct {
 } mux_slot;
 struct tc_relay_mux {
     tc_derp *derp; tc_p2p *p2p; tc_relay_invite invite; tc_relay_endpoint ep; int has_ep; uint8_t local_key[32];
-    int host, wake[2], stop_req, closed, derp_err, client_done, q_head, q_count, tomb_head;
+    int host, disable_p2p, allow_lan, wake[2], stop_req, closed, derp_err, client_done, q_head, q_count, tomb_head;
     pthread_t thread; pthread_mutex_t mu; pthread_cond_t cv;
     mux_pending q[MUX_PENDING]; mux_slot slots[MUX_SLOTS]; mux_tomb tombs[MUX_TOMBS];
     mux_p2p_st p2p_st[MUX_SLOTS];
-    uint8_t p2p_en_q[MUX_SLOTS][32]; int p2p_en_head, p2p_en_count;
+    mux_p2p_en p2p_en_q[MUX_SLOTS]; int p2p_en_head, p2p_en_count;
+    mux_p2p_cand p2p_cand_q[MUX_SLOTS]; int p2p_cand_head, p2p_cand_count;
+    uint8_t local_cands[TC_P2P_MAX_CAND_PAYLOAD]; size_t local_cands_len; uint32_t local_cands_gen;
 };
 
 static uint64_t read_be64(const uint8_t *p) {
@@ -101,7 +105,7 @@ static int flush_rx(mux_slot *s) {
     }
     s->rx_off = s->rx_len = 0; return 0;
 }
-static void mux_p2p_status_cb(void *ctx, const uint8_t peer[32], int is_p2p, const char *addr) {
+static void mux_p2p_status_cb(void *ctx, const uint8_t peer[32], int is_p2p) {
     tc_relay_mux *m = (tc_relay_mux *)ctx;
     pthread_mutex_lock(&m->mu);
     int idx = -1;
@@ -113,14 +117,6 @@ static void mux_p2p_status_cb(void *ctx, const uint8_t peer[32], int is_p2p, con
         m->p2p_st[idx].used = 1;
         memcpy(m->p2p_st[idx].peer, peer, 32);
         m->p2p_st[idx].is_p2p = (is_p2p != 0);
-        if (addr && *addr) {
-            size_t n = strlen(addr);
-            if (n >= sizeof(m->p2p_st[idx].addr)) n = sizeof(m->p2p_st[idx].addr) - 1u;
-            memcpy(m->p2p_st[idx].addr, addr, n);
-            m->p2p_st[idx].addr[n] = '\0';
-        } else {
-            m->p2p_st[idx].addr[0] = '\0';
-        }
     }
     pthread_mutex_unlock(&m->mu);
 }
@@ -134,20 +130,61 @@ static void clear_p2p_status(tc_relay_mux *m, const uint8_t peer[32]) {
     }
     pthread_mutex_unlock(&m->mu);
 }
-static void drain_p2p_enable_q(tc_relay_mux *m, uint64_t t) {
+static void sync_local_cands(tc_relay_mux *m) {
+    if (!m->p2p) return;
+    uint32_t g = tc_p2p_cand_gen(m->p2p);
+    pthread_mutex_lock(&m->mu);
+    int need = (g != m->local_cands_gen);
+    pthread_mutex_unlock(&m->mu);
+    if (!need) return;
+    uint8_t buf[TC_P2P_MAX_CAND_PAYLOAD];
+    size_t n = tc_p2p_build_cands(m->p2p, buf);
+    pthread_mutex_lock(&m->mu);
+    m->local_cands_len = n;
+    if (n > 0) memcpy(m->local_cands, buf, n);
+    m->local_cands_gen = g;
+    pthread_mutex_unlock(&m->mu);
+}
+static int has_active_slot(const tc_relay_mux *m, const uint8_t peer[32]) {
+    for (int i = 0; i < MUX_SLOTS; i++) {
+        const mux_slot *s = &m->slots[i];
+        if (s->used && !s->draining && !s->need_close && !s->release &&
+            sodium_memcmp(s->stream.peer_pubkey, peer, 32) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+static void drain_p2p_queues(tc_relay_mux *m, uint64_t t) {
     for (;;) {
-        uint8_t peer[32];
+        mux_p2p_en it;
         int has = 0;
         pthread_mutex_lock(&m->mu);
         if (m->p2p_en_count > 0) {
-            memcpy(peer, m->p2p_en_q[m->p2p_en_head], 32);
+            it = m->p2p_en_q[m->p2p_en_head];
+            sodium_memzero(&m->p2p_en_q[m->p2p_en_head], sizeof(it));
             m->p2p_en_head = (m->p2p_en_head + 1) % MUX_SLOTS;
             m->p2p_en_count--;
             has = 1;
         }
         pthread_mutex_unlock(&m->mu);
         if (!has) break;
-        if (m->p2p) tc_p2p_enable_peer(m->p2p, m->derp, peer, t);
+        if (m->p2p && has_active_slot(m, it.peer)) tc_p2p_enable_peer(m->p2p, it.peer, it.key, t);
+        sodium_memzero(&it, sizeof(it));
+    }
+    for (;;) {
+        mux_p2p_cand it;
+        int has = 0;
+        pthread_mutex_lock(&m->mu);
+        if (m->p2p_cand_count > 0) {
+            it = m->p2p_cand_q[m->p2p_cand_head];
+            m->p2p_cand_head = (m->p2p_cand_head + 1) % MUX_SLOTS;
+            m->p2p_cand_count--;
+            has = 1;
+        }
+        pthread_mutex_unlock(&m->mu);
+        if (!has) break;
+        if (m->p2p && has_active_slot(m, it.peer)) tc_p2p_add_peer_cands(m->p2p, it.peer, it.data, it.len, t);
     }
 }
 static void release_slot(tc_relay_mux *m, mux_slot *s) {
@@ -261,8 +298,11 @@ static void *mux_thread(void *arg) {
     tc_relay_mux *m = (tc_relay_mux *)arg; uint64_t next_tick = now_ms() + MUX_TICK_MS;
     struct pollfd pfds[4 + MUX_SLOTS]; int pslot[4 + MUX_SLOTS];
     if (m->has_ep) {
-        m->p2p = tc_p2p_new(m->local_key, m->invite.admission_secret, m->host, &m->ep, now_ms());
-        if (m->p2p) tc_p2p_set_status_cb(m->p2p, mux_p2p_status_cb, m);
+        m->p2p = tc_p2p_new(m->local_key, m->host, &m->ep, m->disable_p2p, m->allow_lan, now_ms());
+        if (m->p2p) {
+            tc_p2p_set_status_cb(m->p2p, mux_p2p_status_cb, m);
+            sync_local_cands(m);
+        }
     }
     if (!m->host) {
         uint64_t cid = 0; mux_slot *s = &m->slots[0]; tc_relay_stream_config cfg;
@@ -277,7 +317,8 @@ static void *mux_thread(void *arg) {
         int dfd = tc_derp_pollfd(m->derp), ufd4 = -1, ufd6 = -1, nfds = 2, active = 0, buf_rdy, to;
         int idx_u4 = -1, idx_u6 = -1, slot_base;
         if (dfd < 0) { m->derp_err = 1; break; }
-        drain_p2p_enable_q(m, now_ms());
+        drain_p2p_queues(m, now_ms());
+        sync_local_cands(m);
         pfds[0] = (struct pollfd){ .fd = m->wake[0], .events = POLLIN };
         pfds[1] = (struct pollfd){ .fd = dfd,        .events = POLLIN };
         if (m->p2p) tc_p2p_fds(m->p2p, &ufd4, &ufd6);
@@ -301,19 +342,17 @@ static void *mux_thread(void *arg) {
             uint8_t wb[32]; ssize_t wn;
             do { wn = recv(m->wake[0], wb, sizeof(wb), 0); } while (wn > 0 || (wn < 0 && errno == EINTR));
             if (wn == 0 || (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK) || stop_req(m)) break;
-            drain_p2p_enable_q(m, now_ms());
+            drain_p2p_queues(m, now_ms());
         }
         if (pfds[1].revents & POLLNVAL) { m->derp_err = 1; break; }
         if ((pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) || buf_rdy) {
             uint8_t peer[32], pkt[2048];
-            uint64_t t = now_ms();
             for (int n = 0; n < 16 && !m->derp_err && !stop_req(m); n++) {
                 size_t plen = 0; int rc;
                 if (n > 0 && tc_derp_buffered(m->derp) <= 0) break;
                 if ((rc = tc_derp_next(m->derp, peer, pkt, sizeof(pkt), &plen)) == 0) {
-                    if (!m->p2p || !tc_p2p_on_derp(m->p2p, m->derp, peer, pkt, plen, t)) {
-                        handle_pkt(m, peer, pkt, plen);
-                    }
+                    if (plen >= 4u && memcmp(pkt, "TCP2", 4) == 0) continue;
+                    handle_pkt(m, peer, pkt, plen);
                 } else if (rc < 0) { m->derp_err = 1; break; }
             }
             sodium_memzero(pkt, sizeof(pkt));
@@ -323,10 +362,11 @@ static void *mux_thread(void *arg) {
             uint64_t t = now_ms();
             for (int n = 0; n < 32 && !m->derp_err && !stop_req(m); n++) {
                 size_t plen = 0;
-                int rc = tc_p2p_on_udp(m->p2p, 0, m->derp, peer, pkt, sizeof(pkt), &plen, t);
+                int rc = tc_p2p_on_udp(m->p2p, 0, peer, pkt, sizeof(pkt), &plen, t);
                 if (rc == 0) handle_pkt(m, peer, pkt, plen);
                 else if (rc < 0) break;
             }
+            sync_local_cands(m);
             sodium_memzero(pkt, sizeof(pkt));
         }
         if (m->p2p && idx_u6 >= 0 && (pfds[idx_u6].revents & POLLIN)) {
@@ -334,10 +374,11 @@ static void *mux_thread(void *arg) {
             uint64_t t = now_ms();
             for (int n = 0; n < 32 && !m->derp_err && !stop_req(m); n++) {
                 size_t plen = 0;
-                int rc = tc_p2p_on_udp(m->p2p, 1, m->derp, peer, pkt, sizeof(pkt), &plen, t);
+                int rc = tc_p2p_on_udp(m->p2p, 1, peer, pkt, sizeof(pkt), &plen, t);
                 if (rc == 0) handle_pkt(m, peer, pkt, plen);
                 else if (rc < 0) break;
             }
+            sync_local_cands(m);
             sodium_memzero(pkt, sizeof(pkt));
         }
         for (int k = slot_base; k < nfds && !m->derp_err && !stop_req(m); k++) {
@@ -361,7 +402,7 @@ static void *mux_thread(void *arg) {
         }
         if (!m->derp_err && now_ms() >= next_tick) {
             uint64_t t = now_ms();
-            if (m->p2p) tc_p2p_tick(m->p2p, m->derp, t);
+            if (m->p2p) tc_p2p_tick(m->p2p, t);
             for (int i = 0; i < MUX_SLOTS && !m->derp_err; i++) {
                 mux_slot *s = &m->slots[i];
                 if (!s->used) continue;
@@ -382,7 +423,7 @@ done:
     return NULL;
 }
 int tc_relay_mux_start(tc_relay_mux **out, tc_derp *connected, const tc_relay_invite *invite,
-                       const tc_relay_endpoint *ep, int host) {
+                       const tc_relay_endpoint *ep, int host, int disable_p2p, int allow_lan) {
     uint8_t key[32]; tc_relay_mux *m = NULL; int mu_ok = 0, cv_ok = 0;
     if (out) *out = NULL;
     if (!out || !connected || !invite || sodium_init() < 0) return -1;
@@ -400,6 +441,7 @@ int tc_relay_mux_start(tc_relay_mux **out, tc_derp *connected, const tc_relay_in
     if (pthread_cond_init(&m->cv, NULL) != 0) goto fail;
     cv_ok = 1;
     m->derp = connected; m->invite = *invite; m->host = (host != 0);
+    m->disable_p2p = (disable_p2p != 0); m->allow_lan = (allow_lan != 0);
     if (ep) { m->ep = *ep; m->has_ep = 1; }
     memcpy(m->local_key, key, 32); sodium_memzero(key, sizeof(key));
     if (pthread_create(&m->thread, NULL, mux_thread, m) != 0) { m->derp = NULL; goto fail; }
@@ -413,32 +455,49 @@ fail:
     }
     return -1;
 }
-void tc_relay_mux_enable_p2p(tc_relay_mux *m, const uint8_t peer[32]) {
+void tc_relay_mux_enable_p2p(tc_relay_mux *m, const uint8_t peer[32], const uint8_t p2p_key[32]) {
     uint8_t b = 1;
-    if (!m || !peer) return;
+    if (!m || !peer || !p2p_key) return;
     pthread_mutex_lock(&m->mu);
     if (!m->stop_req && !m->closed && m->p2p_en_count < MUX_SLOTS) {
         int tail = (m->p2p_en_head + m->p2p_en_count) % MUX_SLOTS;
-        memcpy(m->p2p_en_q[tail], peer, 32);
+        memcpy(m->p2p_en_q[tail].peer, peer, 32);
+        memcpy(m->p2p_en_q[tail].key, p2p_key, 32);
         m->p2p_en_count++;
     }
     pthread_mutex_unlock(&m->mu);
     (void)send(m->wake[1], &b, 1, MUX_SEND_FLAGS);
 }
-int tc_relay_mux_peer_status(tc_relay_mux *m, const uint8_t peer[32], char *addr_out, size_t cap) {
+void tc_relay_mux_add_cands(tc_relay_mux *m, const uint8_t peer[32], const uint8_t *payload, size_t len) {
+    uint8_t b = 1;
+    if (!m || !peer || !payload || len == 0 || len > TC_P2P_MAX_CAND_PAYLOAD) return;
+    pthread_mutex_lock(&m->mu);
+    if (!m->stop_req && !m->closed && m->p2p_cand_count < MUX_SLOTS) {
+        int tail = (m->p2p_cand_head + m->p2p_cand_count) % MUX_SLOTS;
+        memcpy(m->p2p_cand_q[tail].peer, peer, 32);
+        memcpy(m->p2p_cand_q[tail].data, payload, len);
+        m->p2p_cand_q[tail].len = len;
+        m->p2p_cand_count++;
+    }
+    pthread_mutex_unlock(&m->mu);
+    (void)send(m->wake[1], &b, 1, MUX_SEND_FLAGS);
+}
+size_t tc_relay_mux_local_cands(tc_relay_mux *m, uint8_t out[TC_P2P_MAX_CAND_PAYLOAD], uint32_t *gen_out) {
+    if (!m || !out) return 0;
+    pthread_mutex_lock(&m->mu);
+    size_t n = m->local_cands_len;
+    if (n > 0) memcpy(out, m->local_cands, n);
+    if (gen_out) *gen_out = m->local_cands_gen;
+    pthread_mutex_unlock(&m->mu);
+    return n;
+}
+int tc_relay_mux_peer_status(tc_relay_mux *m, const uint8_t peer[32]) {
     int is_p2p = 0;
-    if (addr_out && cap > 0) addr_out[0] = '\0';
     if (!m || !peer) return 0;
     pthread_mutex_lock(&m->mu);
     for (int i = 0; i < MUX_SLOTS; i++) {
         if (m->p2p_st[i].used && sodium_memcmp(m->p2p_st[i].peer, peer, 32) == 0) {
             is_p2p = m->p2p_st[i].is_p2p;
-            if (is_p2p && addr_out && cap > 0) {
-                size_t n = strlen(m->p2p_st[i].addr);
-                if (n >= cap) n = cap - 1u;
-                memcpy(addr_out, m->p2p_st[i].addr, n);
-                addr_out[n] = '\0';
-            }
             break;
         }
     }

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
-	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,8 +19,13 @@ import (
 )
 
 const (
-	tuiMaxTabs  = 8
+	tuiMaxTabs  = 16
 	tuiTabLines = 128
+
+	dmStateNone = iota
+	dmStateOutgoing
+	dmStateIncoming
+	dmStateActive
 )
 
 var errTUIInt = errors.New("tui interrupt")
@@ -44,31 +51,61 @@ type tuiLine struct {
 }
 
 type tuiTab struct {
-	used   bool
-	isDM   bool
-	unread bool
-	name   string
-	dm     dmSession
-	lines  [tuiTabLines]tuiLine
-	head   int
-	count  int
+	used       bool
+	isDM       bool
+	unread     bool
+	needRotate bool
+	name       string
+	chanID     [e2eeChanIDLen]byte
+	peerID     [e2eePeerIDLen]byte
+	myChain    senderChain
+	lines      [tuiTabLines]tuiLine
+	head       int
+	count      int
 }
 
-// ircTUI manages multi-channel client state (#general + E2EE DM tabs) and,
-// when both stdin and stdout are real TTYs, renders an IRC-style split view
-// with scrolling messages above a fixed tab/status bar and bottom input line.
+type roomPeer struct {
+	id           [e2eePeerIDLen]byte
+	shortID      string
+	pair         pairSession
+	nick         string
+	displayNick  string
+	dmState      int
+	gotHello     bool
+	lastSyncResp time.Time
+	channels     map[[e2eeChanIDLen]byte]bool
+	sentKeyID    map[[e2eeChanIDLen]byte]uint32
+	senderKeys   map[[e2eeChanIDLen]byte]*senderChain
+}
+
+type outFrame struct {
+	ft   byte
+	body []byte
+}
+
+// ircTUI owns the v4 client E2EE state machine (hard peer verification gate,
+// separate DM consent gate, multi-party Sender Key channels) and renders an
+// IRC-style split TTY view (or plain text when piped).
 type ircTUI struct {
-	mu        sync.Mutex
-	active    bool
-	useColor  bool
-	isP2P     bool
-	inFd      int
-	outFd     int
-	out       io.Writer
-	origState *term.State
-	rows      int
-	cols      int
-	nick      string
+	mu           sync.Mutex
+	active       bool
+	useColor     bool
+	isP2P        bool
+	inFd         int
+	outFd        int
+	out          io.Writer
+	origState    *term.State
+	rows         int
+	cols         int
+	nick         string
+	myPeerID     [e2eePeerIDLen]byte
+	localID      *localIdentity
+	trustedPeers [][32]byte
+	writeFrame   func(frameType byte, body []byte) error
+
+	peers        map[[e2eePeerIDLen]byte]*roomPeer
+	seenNickKeys map[string][32]byte // lowercase nick -> first verified idPub
+
 	input     []byte
 	escState  int
 	tabs      [tuiMaxTabs]tuiTab
@@ -77,13 +114,29 @@ type ircTUI struct {
 	stopWinch chan struct{}
 }
 
-func newClientUI(in io.Reader, out io.Writer, nick string) *ircTUI {
+func newClientUI(
+	in io.Reader,
+	out io.Writer,
+	nick string,
+	myPeerID [e2eePeerIDLen]byte,
+	localID *localIdentity,
+	trustedPeers [][32]byte,
+	writeFrame func(frameType byte, body []byte) error,
+) *ircTUI {
 	t := &ircTUI{
-		out:   out,
-		nick:  nick,
-		input: make([]byte, 0, relayRoomMaxMsg),
+		out:          out,
+		nick:         nick,
+		myPeerID:     myPeerID,
+		localID:      localID,
+		trustedPeers: trustedPeers,
+		writeFrame:   writeFrame,
+		peers:        make(map[[e2eePeerIDLen]byte]*roomPeer),
+		seenNickKeys: make(map[string][32]byte),
+		input:        make([]byte, 0, relayRoomMaxMsg),
 	}
-	t.tabs[0] = tuiTab{used: true, isDM: false, name: "#general"}
+	genID := computeChannelID("#general")
+	t.tabs[0] = tuiTab{used: true, isDM: false, name: "#general", chanID: genID}
+	_ = t.tabs[0].myChain.Rotate()
 	t.curTab = 0
 
 	inFile, ok1 := in.(*os.File)
@@ -143,8 +196,15 @@ func (t *ircTUI) Close() {
 		return
 	}
 	t.mu.Lock()
+	for _, p := range t.peers {
+		p.pair.Clear()
+		for _, sc := range p.senderKeys {
+			sc.Clear()
+		}
+	}
+	t.peers = nil
 	for i := range t.tabs {
-		t.tabs[i].dm.clear()
+		t.tabs[i].myChain.Clear()
 	}
 	if !t.active {
 		t.mu.Unlock()
@@ -167,6 +227,1149 @@ func (t *ircTUI) Close() {
 	}
 	if orig != nil {
 		_ = term.Restore(inFd, orig)
+	}
+}
+
+func (t *ircTUI) flushFrames(frames []outFrame) error {
+	for _, f := range frames {
+		if err := t.writeFrame(f.ft, f.body); err != nil {
+			zeroBytes(f.body)
+			return err
+		}
+		zeroBytes(f.body)
+	}
+	return nil
+}
+
+func (t *ircTUI) JoinChannel(name string) error {
+	name = strings.ToLower(name)
+	if !validChannelName(name) {
+		return errors.New("invalid channel name")
+	}
+	cid := computeChannelID(name)
+	var frames []outFrame
+
+	t.mu.Lock()
+	idx := t.findChanTabLocked(cid)
+	if idx < 0 {
+		idx = t.openChanTabLocked(name, cid)
+		if idx < 0 {
+			t.mu.Unlock()
+			t.PrintSys("max tabs open (use /part or /close first)")
+			return nil
+		}
+	} else {
+		t.tabs[idx].name = name
+	}
+	if !t.tabs[idx].myChain.active {
+		_ = t.tabs[idx].myChain.Rotate()
+	}
+	frames = append(frames, outFrame{ft: relayFrameChanJoin, body: append([]byte(nil), cid[:]...)})
+	// Distribute our Sender Key ONLY to already-verified peers in this channel.
+	for _, p := range t.peers {
+		if p.pair.verified && p.channels[cid] {
+			if f, ok := t.buildSenderKeyFrameLocked(p, &t.tabs[idx]); ok {
+				frames = append(frames, f)
+			}
+		}
+	}
+	if idx != t.curTab {
+		t.curTab = idx
+		t.tabs[idx].unread = false
+		if t.active {
+			t.fullRedrawLocked()
+		}
+	}
+	t.mu.Unlock()
+	return t.flushFrames(frames)
+}
+
+func (t *ircTUI) encodePairMsgLocked(p *roomPeer, inner []byte) (outFrame, bool) {
+	if !p.pair.verified {
+		return outFrame{}, false
+	}
+	seq, ct, err := p.pair.encryptPair(inner)
+	if err != nil {
+		return outFrame{}, false
+	}
+	body := make([]byte, e2eePeerIDLen+8+len(ct))
+	copy(body[:e2eePeerIDLen], p.id[:])
+	binary.BigEndian.PutUint64(body[e2eePeerIDLen:e2eePeerIDLen+8], seq)
+	copy(body[e2eePeerIDLen+8:], ct)
+	return outFrame{ft: relayFramePairMsg, body: body}, true
+}
+
+func (t *ircTUI) buildHelloFrameLocked(p *roomPeer) (outFrame, bool) {
+	inner := make([]byte, 2+len(t.nick))
+	inner[0] = innerHello
+	inner[1] = byte(len(t.nick))
+	copy(inner[2:], t.nick)
+	f, ok := t.encodePairMsgLocked(p, inner)
+	zeroBytes(inner)
+	return f, ok
+}
+
+func (t *ircTUI) buildSyncReqFrameLocked(p *roomPeer) (outFrame, bool) {
+	return t.encodePairMsgLocked(p, []byte{innerSyncReq})
+}
+
+func (t *ircTUI) buildSenderKeyFrameLocked(p *roomPeer, tab *tuiTab) (outFrame, bool) {
+	if !p.pair.verified || tab == nil || !tab.used || tab.isDM || !tab.myChain.active || tab.needRotate {
+		return outFrame{}, false
+	}
+	if !p.gotHello && p.sentKeyID[tab.chanID] == tab.myChain.keyID {
+		return outFrame{}, false
+	}
+	// kind(1) || chan_id(16) || key_id(4) || seq(8) || chain_key(32) || name_len(1) || name
+	inner := make([]byte, 1+e2eeChanIDLen+4+8+32+1+len(tab.name))
+	off := 0
+	inner[off] = innerSenderKey
+	off++
+	off += copy(inner[off:], tab.chanID[:])
+	binary.BigEndian.PutUint32(inner[off:off+4], tab.myChain.keyID)
+	off += 4
+	binary.BigEndian.PutUint64(inner[off:off+8], tab.myChain.seq)
+	off += 8
+	off += copy(inner[off:], tab.myChain.chain[:])
+	inner[off] = byte(len(tab.name))
+	off++
+	copy(inner[off:], tab.name)
+	f, ok := t.encodePairMsgLocked(p, inner)
+	zeroBytes(inner)
+	if ok {
+		p.sentKeyID[tab.chanID] = tab.myChain.keyID
+	}
+	return f, ok
+}
+
+func (t *ircTUI) onPairReadyLocked(p *roomPeer) []outFrame {
+	if isTrustedPeerKey(t.trustedPeers, p.pair.peerBundle.idPub) {
+		return t.markPeerVerifiedLocked(p, "preverified identity")
+	}
+	t.appendTabMsgLocked(0, time.Now().Unix(), "*",
+		fmt.Sprintf("peer %s connected [UNVERIFIED] — your code: %s (compare out-of-band, then run /verify %s <peer's code>)",
+			p.shortID, formatSASCode(p.pair.sas), p.shortID))
+	return nil
+}
+
+func (t *ircTUI) markPeerVerifiedLocked(p *roomPeer, reason string) []outFrame {
+	if p.pair.state != pairStateReady {
+		return nil
+	}
+	p.pair.verified = true
+	t.appendTabMsgLocked(0, time.Now().Unix(), "*",
+		fmt.Sprintf("peer %s verified (%s) | SAS %s", p.shortID, reason, formatSASCode(p.pair.sas)))
+
+	var frames []outFrame
+	if f, ok := t.buildHelloFrameLocked(p); ok {
+		frames = append(frames, f)
+	}
+	for i := range t.tabs {
+		tab := &t.tabs[i]
+		if !tab.used || tab.isDM {
+			continue
+		}
+		if p.channels[tab.chanID] {
+			if f, ok := t.buildSenderKeyFrameLocked(p, tab); ok {
+				frames = append(frames, f)
+			}
+		}
+	}
+	if f, ok := t.buildSyncReqFrameLocked(p); ok {
+		frames = append(frames, f)
+	}
+	return frames
+}
+
+func (t *ircTUI) rotateChannelKeyLocked(tab *tuiTab) []outFrame {
+	if tab == nil || !tab.used || tab.isDM {
+		return nil
+	}
+	if err := tab.myChain.Rotate(); err != nil {
+		return nil
+	}
+	tab.needRotate = false
+	var frames []outFrame
+	for _, p := range t.peers {
+		// HARD GATE: never send rotated Sender Key to unverified peers.
+		if p.pair.verified && p.channels[tab.chanID] {
+			if f, ok := t.buildSenderKeyFrameLocked(p, tab); ok {
+				frames = append(frames, f)
+			}
+		}
+	}
+	return frames
+}
+
+func (t *ircTUI) HandlePeerJoin(body []byte) {
+	if len(body) != e2eePeerIDLen+e2eePrekeyBundleLen {
+		return
+	}
+	var peerID [e2eePeerIDLen]byte
+	copy(peerID[:], body[:e2eePeerIDLen])
+	if peerID == [e2eePeerIDLen]byte{} || peerID == t.myPeerID {
+		return
+	}
+	bundle, err := parseAndVerifyPrekeyBundle(body[e2eePeerIDLen:])
+	if err != nil {
+		return
+	}
+
+	var frames []outFrame
+	t.mu.Lock()
+	if _, exists := t.peers[peerID]; exists {
+		t.mu.Unlock()
+		return
+	}
+	if len(t.peers) >= relayRoomMaxClients {
+		t.mu.Unlock()
+		return
+	}
+	p := &roomPeer{
+		id:         peerID,
+		shortID:    formatPeerIDShort(peerID),
+		channels:   make(map[[e2eeChanIDLen]byte]bool),
+		sentKeyID:  make(map[[e2eeChanIDLen]byte]uint32),
+		senderKeys: make(map[[e2eeChanIDLen]byte]*senderChain),
+	}
+	p.pair.peerBundle = bundle
+	t.peers[peerID] = p
+
+	// Deterministic initiator: higher peer_id sends PAIR_INIT.
+	if bytes.Compare(t.myPeerID[:], peerID[:]) > 0 {
+		initBody, ierr := p.pair.initiate(t.localID, t.myPeerID, peerID, bundle)
+		if ierr == nil {
+			pkt := make([]byte, e2eePeerIDLen+1+len(initBody))
+			copy(pkt[:e2eePeerIDLen], peerID[:])
+			pkt[e2eePeerIDLen] = pairSubInit
+			copy(pkt[e2eePeerIDLen+1:], initBody)
+			frames = append(frames, outFrame{ft: relayFramePairHS, body: pkt})
+		}
+	}
+	t.mu.Unlock()
+	_ = t.flushFrames(frames)
+}
+
+func (t *ircTUI) HandlePeerLeave(body []byte) {
+	if len(body) != e2eePeerIDLen {
+		return
+	}
+	var peerID [e2eePeerIDLen]byte
+	copy(peerID[:], body)
+
+	t.mu.Lock()
+	p := t.peers[peerID]
+	if p != nil {
+		wasVerified := p.pair.verified
+		label := p.displayNick
+		if label == "" {
+			label = p.shortID
+		}
+		affected := make([][e2eeChanIDLen]byte, 0, len(p.channels))
+		for cid := range p.channels {
+			affected = append(affected, cid)
+		}
+		p.pair.Clear()
+		for _, sc := range p.senderKeys {
+			sc.Clear()
+		}
+		delete(t.peers, peerID)
+
+		if wasVerified {
+			for _, cid := range affected {
+				if idx := t.findChanTabLocked(cid); idx >= 0 {
+					t.tabs[idx].needRotate = true
+				}
+			}
+		}
+		if dmIdx := t.findDMTabByPeerLocked(peerID); dmIdx >= 0 {
+			t.appendTabMsgLocked(dmIdx, time.Now().Unix(), "*", label+" disconnected (DM closed)")
+		}
+		t.appendTabMsgLocked(0, time.Now().Unix(), "*", label+" left")
+		if t.active {
+			t.redrawBarsLocked()
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *ircTUI) HandlePairHS(body []byte) {
+	if len(body) < e2eePeerIDLen+1 {
+		return
+	}
+	var srcID [e2eePeerIDLen]byte
+	copy(srcID[:], body[:e2eePeerIDLen])
+	sub := body[e2eePeerIDLen]
+	payload := body[e2eePeerIDLen+1:]
+
+	var frames []outFrame
+	t.mu.Lock()
+	p := t.peers[srcID]
+	if p != nil {
+		switch sub {
+		case pairSubInit:
+			if p.pair.state == pairStateNone && bytes.Compare(srcID[:], t.myPeerID[:]) > 0 {
+				ackBody, err := p.pair.respond(t.localID, t.myPeerID, srcID, p.pair.peerBundle, payload)
+				if err == nil {
+					pkt := make([]byte, e2eePeerIDLen+1+len(ackBody))
+					copy(pkt[:e2eePeerIDLen], srcID[:])
+					pkt[e2eePeerIDLen] = pairSubAck
+					copy(pkt[e2eePeerIDLen+1:], ackBody)
+					frames = append(frames, outFrame{ft: relayFramePairHS, body: pkt})
+				}
+			}
+		case pairSubAck:
+			confirmBody, err := p.pair.finishAck(payload)
+			if err == nil {
+				pkt := make([]byte, e2eePeerIDLen+1+len(confirmBody))
+				copy(pkt[:e2eePeerIDLen], srcID[:])
+				pkt[e2eePeerIDLen] = pairSubConfirm
+				copy(pkt[e2eePeerIDLen+1:], confirmBody)
+				frames = append(frames, outFrame{ft: relayFramePairHS, body: pkt})
+				frames = append(frames, t.onPairReadyLocked(p)...)
+			}
+		case pairSubConfirm:
+			if err := p.pair.finishConfirm(payload); err == nil {
+				frames = append(frames, t.onPairReadyLocked(p)...)
+			}
+		}
+	}
+	t.mu.Unlock()
+	_ = t.flushFrames(frames)
+}
+
+func (t *ircTUI) HandlePairMsg(body []byte) {
+	if len(body) <= e2eePeerIDLen+8+e2eeGCMTagLen {
+		return
+	}
+	var srcID [e2eePeerIDLen]byte
+	copy(srcID[:], body[:e2eePeerIDLen])
+	seq := binary.BigEndian.Uint64(body[e2eePeerIDLen : e2eePeerIDLen+8])
+	ct := body[e2eePeerIDLen+8:]
+
+	var frames []outFrame
+	t.mu.Lock()
+	p := t.peers[srcID]
+	// HARD VERIFICATION GATE: drop any PAIR_MSG from an unverified peer.
+	if p == nil || !p.pair.verified {
+		t.mu.Unlock()
+		return
+	}
+	pt, err := p.pair.decryptPair(seq, ct)
+	if err != nil || len(pt) == 0 {
+		t.mu.Unlock()
+		return
+	}
+	defer zeroBytes(pt)
+
+	kind := pt[0]
+	data := pt[1:]
+	switch kind {
+	case innerHello:
+		if len(data) >= 2 {
+			nlen := int(data[0])
+			if nlen > 0 && nlen <= maxNickBytes && 1+nlen == len(data) && validNick(data[1:]) {
+				nick := string(data[1:])
+				low := strings.ToLower(nick)
+				if prevKey, seen := t.seenNickKeys[low]; seen && prevKey != p.pair.peerBundle.idPub {
+					t.appendTabMsgLocked(0, time.Now().Unix(), "*",
+						fmt.Sprintf("WARNING: verified peer %s claims nick %s previously held by a different key", p.shortID, nick))
+				} else if !seen && len(t.seenNickKeys) < 64 {
+					t.seenNickKeys[low] = p.pair.peerBundle.idPub
+				}
+				disp := nick
+				for _, other := range t.peers {
+					if other != p && other.pair.verified && strings.EqualFold(other.nick, nick) {
+						disp = nick + p.shortID
+						break
+					}
+				}
+				first := p.nick == ""
+				p.gotHello = true
+				p.nick = nick
+				p.displayNick = disp
+				if dmIdx := t.findDMTabByPeerLocked(p.id); dmIdx >= 0 {
+					t.tabs[dmIdx].name = disp
+				}
+				if first {
+					t.appendTabMsgLocked(0, time.Now().Unix(), "*", fmt.Sprintf("peer %s is %s", p.shortID, disp))
+				}
+				if t.active {
+					t.redrawBarsLocked()
+				}
+			}
+		}
+
+	case innerSyncReq:
+		now := time.Now()
+		if !p.lastSyncResp.IsZero() && now.Sub(p.lastSyncResp) < time.Second {
+			break
+		}
+		p.gotHello = true
+		p.lastSyncResp = now
+		if f, ok := t.buildHelloFrameLocked(p); ok {
+			frames = append(frames, f)
+		}
+		for i := range t.tabs {
+			tab := &t.tabs[i]
+			if tab.used && !tab.isDM && p.channels[tab.chanID] {
+				if f, ok := t.buildSenderKeyFrameLocked(p, tab); ok {
+					frames = append(frames, f)
+				}
+			}
+		}
+
+	case innerSenderKey:
+		// chan_id(16) || key_id(4) || seq(8) || chain_key(32) || name_len(1) || name
+		if len(data) >= e2eeChanIDLen+4+8+32+2 {
+			var cid [e2eeChanIDLen]byte
+			copy(cid[:], data[:e2eeChanIDLen])
+			keyID := binary.BigEndian.Uint32(data[e2eeChanIDLen : e2eeChanIDLen+4])
+			startSeq := binary.BigEndian.Uint64(data[e2eeChanIDLen+4 : e2eeChanIDLen+12])
+			var ckey [32]byte
+			copy(ckey[:], data[e2eeChanIDLen+12:e2eeChanIDLen+44])
+			nlen := int(data[e2eeChanIDLen+44])
+			if startSeq > 0 && startSeq < math.MaxUint64 && nlen >= 2 && nlen <= maxChannelBytes && e2eeChanIDLen+45+nlen == len(data) {
+				cname := string(data[e2eeChanIDLen+45:])
+				if validChannelName(cname) && computeChannelID(cname) == cid && t.findChanTabLocked(cid) >= 0 {
+					sc := p.senderKeys[cid]
+					if sc == nil {
+						sc = &senderChain{}
+						p.senderKeys[cid] = sc
+					} else {
+						sc.Clear()
+					}
+					sc.active = true
+					sc.keyID = keyID
+					sc.seq = startSeq
+					sc.chain = ckey
+				}
+			}
+			zeroBytes(ckey[:])
+		}
+
+	case innerDMOffer:
+		if p.dmState == dmStateOutgoing {
+			// Simultaneous /dm: both verified peers already explicitly consented.
+			p.dmState = dmStateActive
+			if f, ok := t.encodePairMsgLocked(p, []byte{innerDMAccept}); ok {
+				frames = append(frames, f)
+			}
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			idx := t.openDMTabLocked(p.id, label)
+			if idx >= 0 {
+				t.appendTabMsgLocked(idx, time.Now().Unix(), "*", fmt.Sprintf("PQ E2EE DM active with %s | SAS %s", label, formatSASCode(p.pair.sas)))
+			}
+			if t.active {
+				t.redrawBarsLocked()
+			}
+		} else if p.dmState != dmStateActive {
+			p.dmState = dmStateIncoming
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			idx := t.openDMTabLocked(p.id, label)
+			msg := fmt.Sprintf("%s wants a PQ E2EE DM — type /accept %s or /decline %s", label, label, label)
+			if idx >= 0 {
+				t.appendTabMsgLocked(idx, time.Now().Unix(), "*", msg)
+			}
+			if idx != 0 {
+				t.appendTabMsgLocked(0, time.Now().Unix(), "*", msg)
+			}
+			if t.active {
+				t.redrawBarsLocked()
+			}
+		}
+
+	case innerDMAccept:
+		if p.dmState == dmStateOutgoing {
+			p.dmState = dmStateActive
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			idx := t.openDMTabLocked(p.id, label)
+			msg := fmt.Sprintf("PQ E2EE DM active with %s | SAS %s", label, formatSASCode(p.pair.sas))
+			if idx >= 0 {
+				t.appendTabMsgLocked(idx, time.Now().Unix(), "*", msg)
+			}
+			if t.active {
+				t.redrawBarsLocked()
+			}
+		}
+
+	case innerDMDecline:
+		if p.dmState == dmStateOutgoing {
+			p.dmState = dmStateNone
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			idx := t.findDMTabByPeerLocked(p.id)
+			if idx >= 0 {
+				t.appendTabMsgLocked(idx, time.Now().Unix(), "*", label+" declined your DM request")
+			} else {
+				t.appendTabMsgLocked(0, time.Now().Unix(), "*", label+" declined your DM request")
+			}
+			if t.active {
+				t.redrawBarsLocked()
+			}
+		}
+
+	case innerDMText:
+		// HARD SEPARATE CONSENT + VERIFICATION GATE:
+		if !p.pair.verified || p.dmState != dmStateActive {
+			break
+		}
+		clean := sanitizeDisplayText(string(data), relayRoomMaxMsg)
+		if clean == "" {
+			break
+		}
+		label := p.displayNick
+		if label == "" {
+			label = p.shortID
+		}
+		idx := t.openDMTabLocked(p.id, label)
+		if idx >= 0 {
+			t.appendTabMsgLocked(idx, time.Now().Unix(), label, clean)
+		}
+
+	case innerDMClose:
+		p.dmState = dmStateNone
+		label := p.displayNick
+		if label == "" {
+			label = p.shortID
+		}
+		idx := t.findDMTabByPeerLocked(p.id)
+		if idx >= 0 {
+			t.appendTabMsgLocked(idx, time.Now().Unix(), "*", label+" closed the DM")
+		}
+		if t.active {
+			t.redrawBarsLocked()
+		}
+	}
+	t.mu.Unlock()
+	_ = t.flushFrames(frames)
+}
+
+func (t *ircTUI) HandleChanPeerJoin(body []byte) {
+	if len(body) != e2eeChanIDLen+e2eePeerIDLen {
+		return
+	}
+	var cid [e2eeChanIDLen]byte
+	var peerID [e2eePeerIDLen]byte
+	copy(cid[:], body[:e2eeChanIDLen])
+	copy(peerID[:], body[e2eeChanIDLen:])
+
+	var frames []outFrame
+	t.mu.Lock()
+	p := t.peers[peerID]
+	if p != nil {
+		if len(p.channels) < relayRoomMaxChannels || p.channels[cid] {
+			p.channels[cid] = true
+		}
+		if idx := t.findChanTabLocked(cid); idx >= 0 && p.pair.verified {
+			if f, ok := t.buildSenderKeyFrameLocked(p, &t.tabs[idx]); ok {
+				frames = append(frames, f)
+			}
+		}
+	}
+	t.mu.Unlock()
+	_ = t.flushFrames(frames)
+}
+
+func (t *ircTUI) HandleChanPeerPart(body []byte) {
+	if len(body) != e2eeChanIDLen+e2eePeerIDLen {
+		return
+	}
+	var cid [e2eeChanIDLen]byte
+	var peerID [e2eePeerIDLen]byte
+	copy(cid[:], body[:e2eeChanIDLen])
+	copy(peerID[:], body[e2eeChanIDLen:])
+
+	t.mu.Lock()
+	p := t.peers[peerID]
+	if p != nil {
+		wasIn := p.channels[cid]
+		delete(p.channels, cid)
+		delete(p.sentKeyID, cid)
+		if sc := p.senderKeys[cid]; sc != nil {
+			sc.Clear()
+			delete(p.senderKeys, cid)
+		}
+		if wasIn && p.pair.verified {
+			if idx := t.findChanTabLocked(cid); idx >= 0 {
+				t.tabs[idx].needRotate = true
+			}
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *ircTUI) HandleChanMsg(body []byte) {
+	// H->C: chan_id(16) || src_peer_id(8) || key_id(4) || seq(8) || ct
+	if len(body) <= e2eeChanIDLen+e2eePeerIDLen+4+8+e2eeGCMTagLen {
+		return
+	}
+	var cid [e2eeChanIDLen]byte
+	var srcID [e2eePeerIDLen]byte
+	copy(cid[:], body[:e2eeChanIDLen])
+	copy(srcID[:], body[e2eeChanIDLen:e2eeChanIDLen+e2eePeerIDLen])
+	keyID := binary.BigEndian.Uint32(body[e2eeChanIDLen+e2eePeerIDLen : e2eeChanIDLen+e2eePeerIDLen+4])
+	seq := binary.BigEndian.Uint64(body[e2eeChanIDLen+e2eePeerIDLen+4 : e2eeChanIDLen+e2eePeerIDLen+12])
+	ct := body[e2eeChanIDLen+e2eePeerIDLen+12:]
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	p := t.peers[srcID]
+	// HARD VERIFICATION GATE: drop channel messages from unverified peers.
+	if p == nil || !p.pair.verified {
+		return
+	}
+	idx := t.findChanTabLocked(cid)
+	if idx < 0 {
+		return
+	}
+	sc := p.senderKeys[cid]
+	if sc == nil {
+		return
+	}
+	rawNick, rawText, err := sc.Decrypt(cid, srcID, keyID, seq, ct)
+	if err != nil {
+		return
+	}
+	cleanText := sanitizeDisplayText(rawText, relayRoomMaxMsg)
+	if cleanText == "" {
+		return
+	}
+	disp := p.displayNick
+	if disp == "" {
+		disp = sanitizeDisplayText(rawNick, maxNickBytes)
+	}
+	t.appendTabMsgLocked(idx, time.Now().Unix(), disp, cleanText)
+}
+
+func (t *ircTUI) findPeerByRefLocked(ref string) *roomPeer {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil
+	}
+	if strings.HasPrefix(ref, "#") {
+		low := strings.ToLower(ref)
+		for _, p := range t.peers {
+			if strings.ToLower(p.shortID) == low {
+				return p
+			}
+		}
+		return nil
+	}
+	for _, p := range t.peers {
+		if p.pair.verified && (strings.EqualFold(p.displayNick, ref) || strings.EqualFold(p.nick, ref)) {
+			return p
+		}
+	}
+	return nil
+}
+
+func (t *ircTUI) SubmitLine(raw []byte) error {
+	line := string(raw)
+	if len(line) == 0 {
+		return nil
+	}
+	if len(line) > relayRoomMaxMsg {
+		line = clipUTF8(line, relayRoomMaxMsg)
+	}
+
+	if strings.HasPrefix(line, "/") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			return nil
+		}
+		cmd := fields[0]
+		switch cmd {
+		case "/join", "/j":
+			if len(fields) < 2 {
+				t.PrintSys("usage: /join <#channel>")
+				return nil
+			}
+			ch := fields[1]
+			if !strings.HasPrefix(ch, "#") {
+				ch = "#" + ch
+			}
+			if !validChannelName(ch) {
+				t.PrintSys("invalid channel name (use #name, 2-32 chars [a-z0-9._-])")
+				return nil
+			}
+			return t.JoinChannel(ch)
+
+		case "/part":
+			var targetName string
+			if len(fields) >= 2 {
+				targetName = strings.ToLower(fields[1])
+				if !strings.HasPrefix(targetName, "#") {
+					targetName = "#" + targetName
+				}
+			}
+			return t.partChannel(targetName)
+
+		case "/channels":
+			t.mu.Lock()
+			var list []string
+			for i := range t.tabs {
+				if t.tabs[i].used && !t.tabs[i].isDM {
+					list = append(list, t.tabs[i].name)
+				}
+			}
+			t.mu.Unlock()
+			t.PrintSys("channels: " + strings.Join(list, ", "))
+			return nil
+
+		case "/users", "/who":
+			t.mu.Lock()
+			type item struct {
+				sortKey string
+				line    string
+			}
+			items := make([]item, 0, len(t.peers)+1)
+			items = append(items, item{sortKey: "0", line: fmt.Sprintf("%s (%s, you)", t.nick, formatPeerIDShort(t.myPeerID))})
+			for _, p := range t.peers {
+				if p.pair.verified {
+					name := p.displayNick
+					if name == "" {
+						name = "(syncing nick)"
+					}
+					items = append(items, item{
+						sortKey: "1" + strings.ToLower(name),
+						line:    fmt.Sprintf("%s (%s) [VERIFIED]", name, p.shortID),
+					})
+				} else {
+					sas := "(handshaking)"
+					if p.pair.state == pairStateReady {
+						sas = "SAS " + formatSASCode(p.pair.sas)
+					}
+					items = append(items, item{
+						sortKey: "2" + p.shortID,
+						line:    fmt.Sprintf("%s [UNVERIFIED: %s]", p.shortID, sas),
+					})
+				}
+			}
+			t.mu.Unlock()
+			sort.Slice(items, func(i, j int) bool { return items[i].sortKey < items[j].sortKey })
+			parts := make([]string, len(items))
+			for i := range items {
+				parts[i] = items[i].line
+			}
+			t.PrintSys(fmt.Sprintf("peers (%d): %s", len(items), strings.Join(parts, " | ")))
+			return nil
+
+		case "/verify":
+			if len(fields) < 3 {
+				t.PrintSys("usage: /verify <#peer_id> <XXXX-XXXX-XXXX-XXXX>")
+				return nil
+			}
+			ref := fields[1]
+			code := strings.Join(fields[2:], "")
+			var frames []outFrame
+			t.mu.Lock()
+			p := t.findPeerByRefLocked(ref)
+			if p == nil {
+				t.mu.Unlock()
+				t.PrintSys("unknown peer " + ref + " (use /users to list peers)")
+				return nil
+			}
+			if p.pair.state != pairStateReady {
+				t.mu.Unlock()
+				t.PrintSys("peer handshake not yet complete")
+				return nil
+			}
+			if p.pair.verified {
+				t.mu.Unlock()
+				t.PrintSys("peer " + p.shortID + " is already verified")
+				return nil
+			}
+			if !verifySASInput(p.pair.sas, code) {
+				t.mu.Unlock()
+				t.PrintSys("verification FAILED: code does not match transcript SAS (peer remains UNVERIFIED)")
+				return nil
+			}
+			frames = t.markPeerVerifiedLocked(p, "out-of-band SAS")
+			if t.active {
+				t.redrawBarsLocked()
+			}
+			t.mu.Unlock()
+			return t.flushFrames(frames)
+
+		case "/dm", "/msg":
+			if len(fields) < 2 {
+				t.PrintSys("usage: /dm <verified-nick|#peer_id>")
+				return nil
+			}
+			ref := fields[1]
+			var frames []outFrame
+			t.mu.Lock()
+			p := t.findPeerByRefLocked(ref)
+			if p == nil {
+				t.mu.Unlock()
+				t.PrintSys("peer not found or not verified (verify first with /verify <#id> <SAS>)")
+				return nil
+			}
+			if !p.pair.verified {
+				t.mu.Unlock()
+				t.PrintSys("blocked: peer " + p.shortID + " is UNVERIFIED — run /verify first")
+				return nil
+			}
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			idx := t.openDMTabLocked(p.id, label)
+			if idx < 0 {
+				t.mu.Unlock()
+				t.PrintSys("max tabs open (use /close or /part first)")
+				return nil
+			}
+			if p.dmState == dmStateActive {
+				t.switchTabLocked(idx)
+				t.mu.Unlock()
+				t.PrintSys(fmt.Sprintf("PQ E2EE DM already active with %s", label))
+				return nil
+			}
+			p.dmState = dmStateOutgoing
+			if f, ok := t.encodePairMsgLocked(p, []byte{innerDMOffer}); ok {
+				frames = append(frames, f)
+			}
+			t.switchTabLocked(idx)
+			t.appendTabMsgLocked(idx, time.Now().Unix(), "*", fmt.Sprintf("sent DM consent request to %s (waiting for /accept...)", label))
+			t.mu.Unlock()
+			return t.flushFrames(frames)
+
+		case "/accept":
+			var ref string
+			if len(fields) >= 2 {
+				ref = fields[1]
+			}
+			var frames []outFrame
+			t.mu.Lock()
+			var p *roomPeer
+			if ref != "" {
+				p = t.findPeerByRefLocked(ref)
+			} else {
+				for _, cand := range t.peers {
+					if cand.pair.verified && cand.dmState == dmStateIncoming {
+						p = cand
+						break
+					}
+				}
+			}
+			if p == nil || !p.pair.verified || p.dmState != dmStateIncoming {
+				t.mu.Unlock()
+				t.PrintSys("no pending DM consent request from a verified peer")
+				return nil
+			}
+			p.dmState = dmStateActive
+			if f, ok := t.encodePairMsgLocked(p, []byte{innerDMAccept}); ok {
+				frames = append(frames, f)
+			}
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			idx := t.openDMTabLocked(p.id, label)
+			if idx >= 0 {
+				t.switchTabLocked(idx)
+				t.appendTabMsgLocked(idx, time.Now().Unix(), "*", fmt.Sprintf("PQ E2EE DM active with %s | SAS %s", label, formatSASCode(p.pair.sas)))
+			}
+			t.mu.Unlock()
+			return t.flushFrames(frames)
+
+		case "/decline":
+			var ref string
+			if len(fields) >= 2 {
+				ref = fields[1]
+			}
+			var frames []outFrame
+			t.mu.Lock()
+			var p *roomPeer
+			if ref != "" {
+				p = t.findPeerByRefLocked(ref)
+			} else {
+				for _, cand := range t.peers {
+					if cand.pair.verified && cand.dmState == dmStateIncoming {
+						p = cand
+						break
+					}
+				}
+			}
+			if p == nil || !p.pair.verified || p.dmState != dmStateIncoming {
+				t.mu.Unlock()
+				t.PrintSys("no pending DM request to decline")
+				return nil
+			}
+			p.dmState = dmStateNone
+			if f, ok := t.encodePairMsgLocked(p, []byte{innerDMDecline}); ok {
+				frames = append(frames, f)
+			}
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			if idx := t.findDMTabByPeerLocked(p.id); idx >= 0 {
+				t.tabs[idx] = tuiTab{}
+				if t.curTab == idx {
+					t.switchTabLocked(0)
+				} else if t.active {
+					t.redrawBarsLocked()
+				}
+			}
+			t.appendTabMsgLocked(0, time.Now().Unix(), "*", "declined DM request from "+label)
+			t.mu.Unlock()
+			return t.flushFrames(frames)
+
+		case "/close":
+			t.mu.Lock()
+			if t.curTab == 0 {
+				t.mu.Unlock()
+				t.PrintSys("cannot close #general (use Ctrl-C to exit)")
+				return nil
+			}
+			tab := t.tabs[t.curTab]
+			if !tab.isDM {
+				name := tab.name
+				t.mu.Unlock()
+				return t.partChannel(name)
+			}
+			var frames []outFrame
+			if p := t.peers[tab.peerID]; p != nil && p.pair.verified && p.dmState != dmStateNone {
+				p.dmState = dmStateNone
+				if f, ok := t.encodePairMsgLocked(p, []byte{innerDMClose}); ok {
+					frames = append(frames, f)
+				}
+			}
+			t.tabs[t.curTab] = tuiTab{}
+			t.switchTabLocked(0)
+			t.appendTabMsgLocked(0, time.Now().Unix(), "*", "closed DM with "+tab.name)
+			t.mu.Unlock()
+			return t.flushFrames(frames)
+
+		case "/general", "/g":
+			t.mu.Lock()
+			t.switchTabLocked(0)
+			t.mu.Unlock()
+			return nil
+
+		case "/switch":
+			if len(fields) < 2 {
+				t.PrintSys("usage: /switch <#channel|nick>")
+				return nil
+			}
+			target := fields[1]
+			t.mu.Lock()
+			idx := -1
+			for i := range t.tabs {
+				if t.tabs[i].used && strings.EqualFold(t.tabs[i].name, target) {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				t.mu.Unlock()
+				t.PrintSys("no open tab for " + target)
+				return nil
+			}
+			t.switchTabLocked(idx)
+			t.mu.Unlock()
+			return nil
+
+		case "/help":
+			t.PrintSys("commands: /join <#chan>, /part [#chan], /channels, /users, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab> | tabs: Tab, ^N, ^P")
+			return nil
+
+		default:
+			t.PrintSys("unknown command (try /help)")
+			return nil
+		}
+	}
+
+	// Send chat message to active tab (#channel or verified+consented @dm).
+	clean := sanitizeDisplayText(line, relayRoomMaxMsg)
+	if clean == "" {
+		return nil
+	}
+
+	var frames []outFrame
+	t.mu.Lock()
+	tab := &t.tabs[t.curTab]
+	if !tab.isDM {
+		if tab.needRotate {
+			frames = append(frames, t.rotateChannelKeyLocked(tab)...)
+		}
+		keyID, seq, ct, err := tab.myChain.Encrypt(tab.chanID, t.myPeerID, t.nick, clean)
+		if err != nil {
+			t.mu.Unlock()
+			t.PrintSys("failed to encrypt channel message")
+			return nil
+		}
+		// C->H: chan_id(16) || key_id(4) || seq(8) || ct
+		body := make([]byte, e2eeChanIDLen+4+8+len(ct))
+		copy(body[:e2eeChanIDLen], tab.chanID[:])
+		binary.BigEndian.PutUint32(body[e2eeChanIDLen:e2eeChanIDLen+4], keyID)
+		binary.BigEndian.PutUint64(body[e2eeChanIDLen+4:e2eeChanIDLen+12], seq)
+		copy(body[e2eeChanIDLen+12:], ct)
+		frames = append(frames, outFrame{ft: relayFrameChanMsg, body: body})
+		t.appendTabMsgLocked(t.curTab, time.Now().Unix(), t.nick, clean)
+		t.mu.Unlock()
+		return t.flushFrames(frames)
+	}
+
+	p := t.peers[tab.peerID]
+	if p == nil {
+		t.mu.Unlock()
+		t.PrintSys("peer is offline (use /close)")
+		return nil
+	}
+	// HARD GATE: require BOTH independent verification AND explicit DM consent.
+	if !p.pair.verified {
+		t.mu.Unlock()
+		t.PrintSys("blocked: peer is UNVERIFIED — verify first with /verify")
+		return nil
+	}
+	if p.dmState == dmStateOutgoing {
+		t.mu.Unlock()
+		t.PrintSys("waiting for peer to /accept DM consent...")
+		return nil
+	}
+	if p.dmState == dmStateIncoming {
+		t.mu.Unlock()
+		t.PrintSys("type /accept to consent or /decline to reject this DM")
+		return nil
+	}
+	if p.dmState != dmStateActive {
+		t.mu.Unlock()
+		t.PrintSys("DM not active — use /dm <nick> to request consent or /close")
+		return nil
+	}
+	inner := make([]byte, 1+len(clean))
+	inner[0] = innerDMText
+	copy(inner[1:], clean)
+	if f, ok := t.encodePairMsgLocked(p, inner); ok {
+		frames = append(frames, f)
+		t.appendTabMsgLocked(t.curTab, time.Now().Unix(), t.nick, clean)
+	}
+	zeroBytes(inner)
+	t.mu.Unlock()
+	return t.flushFrames(frames)
+}
+
+func (t *ircTUI) partChannel(name string) error {
+	var frames []outFrame
+	t.mu.Lock()
+	idx := t.curTab
+	if name != "" {
+		idx = t.findChanTabLocked(computeChannelID(name))
+	}
+	if idx <= 0 || !t.tabs[idx].used || t.tabs[idx].isDM {
+		t.mu.Unlock()
+		t.PrintSys("cannot part #general (specify a joined #channel)")
+		return nil
+	}
+	cid := t.tabs[idx].chanID
+	cname := t.tabs[idx].name
+	t.tabs[idx].myChain.Clear()
+	t.tabs[idx] = tuiTab{}
+	for _, p := range t.peers {
+		delete(p.channels, cid)
+		delete(p.sentKeyID, cid)
+		if sc := p.senderKeys[cid]; sc != nil {
+			sc.Clear()
+			delete(p.senderKeys, cid)
+		}
+	}
+	frames = append(frames, outFrame{ft: relayFrameChanPart, body: append([]byte(nil), cid[:]...)})
+	if t.curTab == idx {
+		t.switchTabLocked(0)
+	} else if t.active {
+		t.redrawBarsLocked()
+	}
+	t.appendTabMsgLocked(0, time.Now().Unix(), "*", "left "+cname)
+	t.mu.Unlock()
+	return t.flushFrames(frames)
+}
+
+func (t *ircTUI) findChanTabLocked(cid [e2eeChanIDLen]byte) int {
+	for i := 0; i < tuiMaxTabs; i++ {
+		if t.tabs[i].used && !t.tabs[i].isDM && t.tabs[i].chanID == cid {
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *ircTUI) openChanTabLocked(name string, cid [e2eeChanIDLen]byte) int {
+	if idx := t.findChanTabLocked(cid); idx >= 0 {
+		return idx
+	}
+	for i := 1; i < tuiMaxTabs; i++ {
+		if !t.tabs[i].used {
+			t.tabs[i] = tuiTab{used: true, isDM: false, name: name, chanID: cid}
+			_ = t.tabs[i].myChain.Rotate()
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *ircTUI) findDMTabByPeerLocked(peerID [e2eePeerIDLen]byte) int {
+	for i := 1; i < tuiMaxTabs; i++ {
+		if t.tabs[i].used && t.tabs[i].isDM && t.tabs[i].peerID == peerID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *ircTUI) openDMTabLocked(peerID [e2eePeerIDLen]byte, name string) int {
+	if idx := t.findDMTabByPeerLocked(peerID); idx >= 0 {
+		t.tabs[idx].name = name
+		return idx
+	}
+	for i := 1; i < tuiMaxTabs; i++ {
+		if !t.tabs[i].used {
+			t.tabs[i] = tuiTab{used: true, isDM: true, name: name, peerID: peerID}
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *ircTUI) switchTabLocked(idx int) {
+	if idx < 0 || idx >= tuiMaxTabs || !t.tabs[idx].used {
+		return
+	}
+	t.curTab = idx
+	t.tabs[idx].unread = false
+	if t.active {
+		t.fullRedrawLocked()
+	}
+}
+
+func (t *ircTUI) cycleTabLocked(dir int) {
+	for step := 1; step <= tuiMaxTabs; step++ {
+		var cand int
+		if dir >= 0 {
+			cand = (t.curTab + step) % tuiMaxTabs
+		} else {
+			cand = (t.curTab + tuiMaxTabs - (step % tuiMaxTabs)) % tuiMaxTabs
+		}
+		if t.tabs[cand].used {
+			if cand != t.curTab {
+				t.switchTabLocked(cand)
+			}
+			return
+		}
 	}
 }
 
@@ -207,13 +1410,15 @@ func (t *ircTUI) appendStatusBarLocked(b *bytes.Buffer) {
 		}
 		tag := ""
 		if tab.isDM {
-			switch tab.dm.state {
-			case dmStateActive:
-				tag = "[PQ]"
-			case dmStateIncoming:
-				tag = "?"
-			case dmStateOutgoing:
-				tag = "..."
+			if p := t.peers[tab.peerID]; p != nil {
+				switch p.dmState {
+				case dmStateActive:
+					tag = "[PQ]"
+				case dmStateIncoming:
+					tag = "?"
+				case dmStateOutgoing:
+					tag = "..."
+				}
 			}
 		}
 		um := ""
@@ -255,7 +1460,7 @@ func (t *ircTUI) appendStatusBarLocked(b *bytes.Buffer) {
 				} else {
 					b.WriteString("\033[1;37m")
 				}
-			} else if tab.unread || (tab.isDM && tab.dm.state == dmStateIncoming) {
+			} else if tab.unread {
 				b.WriteString("\033[1;33m")
 			} else {
 				b.WriteString("\033[0;90m")
@@ -285,7 +1490,7 @@ func (t *ircTUI) appendStatusBarLocked(b *bytes.Buffer) {
 		used += 1 + len(mode)
 	}
 
-	const pq = " X25519MLKEM768 "
+	const pq = " E2EE-PQ "
 	if used+1+len(pq) <= maxc {
 		if t.useColor {
 			b.WriteString("\033[0;36m")
@@ -313,21 +1518,21 @@ func (t *ircTUI) appendStatusBarLocked(b *bytes.Buffer) {
 func (t *ircTUI) appendHintBarLocked(b *bytes.Buffer) {
 	hints := []struct{ key, desc string }{
 		{"Tab/^N/^P", " tabs"},
+		{"/join #ch", ""},
 		{"/users", ""},
-		{"/dm <nick>", ""},
+		{"/verify", ""},
+		{"/dm", ""},
 		{"/accept", ""},
-		{"/decline", ""},
-		{"/close", ""},
 		{"^C", " quit"},
 	}
 	fmt.Fprintf(b, "\033[%d;1H\033[2K", t.rows)
-	used, maxc := 0, t.cols
+	used := 0
 	for i, h := range hints {
 		need := len(h.key) + len(h.desc)
 		if i > 0 {
 			need += 2
 		}
-		if used+need > maxc {
+		if used+need > t.cols {
 			break
 		}
 		if i > 0 {
@@ -338,7 +1543,7 @@ func (t *ircTUI) appendHintBarLocked(b *bytes.Buffer) {
 			b.WriteString("\033[36m")
 		}
 		b.WriteString(h.key)
-		if len(h.desc) > 0 {
+		if h.desc != "" {
 			if t.useColor {
 				b.WriteString("\033[90m")
 			}
@@ -353,52 +1558,37 @@ func (t *ircTUI) appendHintBarLocked(b *bytes.Buffer) {
 
 func (t *ircTUI) appendInputBarLocked(b *bytes.Buffer) {
 	fmt.Fprintf(b, "\033[%d;1H\033[2K", t.rows-1)
-	maxc := t.cols
 	tab := &t.tabs[t.curTab]
-	var chanLabel string
+	var chanLbl string
 	if tab.isDM {
-		if tab.dm.state == dmStateActive {
-			chanLabel = fmt.Sprintf("[@%s PQ]", tab.name)
+		if p := t.peers[tab.peerID]; p != nil && p.dmState == dmStateActive {
+			chanLbl = fmt.Sprintf("[@%s PQ]", tab.name)
 		} else {
-			chanLabel = fmt.Sprintf("[@%s]", tab.name)
+			chanLbl = fmt.Sprintf("[@%s]", tab.name)
 		}
 	} else {
-		chanLabel = fmt.Sprintf("[%s]", tab.name)
+		chanLbl = fmt.Sprintf("[%s]", tab.name)
 	}
 	promptCols := 2
-	if len(t.nick)+1+len(chanLabel)+6 <= maxc {
+	if len(t.nick)+1+len(chanLbl)+6 <= t.cols {
 		if t.useColor {
-			chanColor := "36"
-			if tab.isDM && tab.dm.state == dmStateActive {
-				chanColor = "1;32"
+			cc := "36"
+			if tab.isDM {
+				if p := t.peers[tab.peerID]; p != nil && p.dmState == dmStateActive {
+					cc = "1;32"
+				}
 			}
-			fmt.Fprintf(b, "\033[1;%dm%s \033[0;%sm%s\033[0;90m> \033[0m",
-				nickColorCode(t.nick), t.nick, chanColor, chanLabel)
+			fmt.Fprintf(b, "\033[1;%dm%s \033[0;%sm%s\033[0;90m> \033[0m", nickColorCode(t.nick), t.nick, cc, chanLbl)
 		} else {
-			b.WriteString(t.nick)
-			b.WriteByte(' ')
-			b.WriteString(chanLabel)
-			b.WriteString("> ")
+			fmt.Fprintf(b, "%s %s> ", t.nick, chanLbl)
 		}
-		promptCols = len(t.nick) + 1 + len(chanLabel) + 2
-	} else if len(chanLabel)+6 <= maxc {
-		if t.useColor {
-			fmt.Fprintf(b, "\033[36m%s\033[0;90m> \033[0m", chanLabel)
-		} else {
-			b.WriteString(chanLabel)
-			b.WriteString("> ")
-		}
-		promptCols = len(chanLabel) + 2
+		promptCols = len(t.nick) + 1 + len(chanLbl) + 2
 	} else {
-		if t.useColor {
-			b.WriteString("\033[90m> \033[0m")
-		} else {
-			b.WriteString("> ")
-		}
+		b.WriteString("> ")
 	}
 	avail := 1
-	if maxc > promptCols+1 {
-		avail = maxc - promptCols - 1
+	if t.cols > promptCols+1 {
+		avail = t.cols - promptCols - 1
 	}
 	start := 0
 	if len(t.input) > avail {
@@ -412,36 +1602,31 @@ func (t *ircTUI) appendInputBarLocked(b *bytes.Buffer) {
 	}
 }
 
-func formatTUITime(ts int64) string {
+func formatChatStamp(stamp int64) string {
 	var tm time.Time
-	if ts > 0 {
-		tm = time.Unix(ts, 0).Local()
+	if stamp > 0 {
+		tm = time.Unix(stamp, 0).Local()
 	} else {
 		tm = time.Now().Local()
 	}
-	now := time.Now().Local()
-	if tm.Year() == now.Year() && tm.YearDay() == now.YearDay() {
-		return tm.Format("15:04:05")
-	}
-	return tm.Format("01-02 15:04")
+	return tm.Format("15:04:05")
 }
 
-func (t *ircTUI) appendChatLineLocked(b *bytes.Buffer, ts int64, nick, text string) {
-	stamp := formatTUITime(ts)
+func (t *ircTUI) appendChatLineLocked(b *bytes.Buffer, stamp int64, sn, st string) {
+	ts := formatChatStamp(stamp)
 	fmt.Fprintf(b, "\033[%d;1H\r\n", t.rows-3)
-	if nick == "*" {
+	if sn == "*" {
 		if t.useColor {
-			fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[33m* %s\033[0m", stamp, text)
+			fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[33m* %s\033[0m", ts, st)
 		} else {
-			fmt.Fprintf(b, "[%s] * %s", stamp, text)
+			fmt.Fprintf(b, "[%s] * %s", ts, st)
 		}
+		return
+	}
+	if t.useColor {
+		fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[1;%dm%s\033[0m: %s", ts, nickColorCode(sn), sn, st)
 	} else {
-		if t.useColor {
-			fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[1;%dm%s\033[0m: %s",
-				stamp, nickColorCode(nick), nick, text)
-		} else {
-			fmt.Fprintf(b, "[%s] %s: %s", stamp, nick, text)
-		}
+		fmt.Fprintf(b, "[%s] %s: %s", ts, sn, st)
 	}
 }
 
@@ -450,7 +1635,6 @@ func (t *ircTUI) redrawInputLocked() {
 		return
 	}
 	var b bytes.Buffer
-	b.Grow(len(t.input) + 128)
 	t.appendInputBarLocked(&b)
 	_, _ = t.out.Write(b.Bytes())
 }
@@ -460,7 +1644,6 @@ func (t *ircTUI) redrawBarsLocked() {
 		return
 	}
 	var b bytes.Buffer
-	b.Grow(len(t.input) + 768)
 	t.appendStatusBarLocked(&b)
 	t.appendHintBarLocked(&b)
 	t.appendInputBarLocked(&b)
@@ -471,8 +1654,8 @@ func (t *ircTUI) fullRedrawLocked() {
 	if !t.active {
 		return
 	}
+	t.querySizeLocked()
 	var b bytes.Buffer
-	b.Grow(8192)
 	fmt.Fprintf(&b, "\033[2J\033[1;%dr", t.rows-3)
 	tab := &t.tabs[t.curTab]
 	show := tab.count
@@ -482,7 +1665,7 @@ func (t *ircTUI) fullRedrawLocked() {
 	}
 	first := (tab.head + tuiTabLines - show) % tuiTabLines
 	for i := 0; i < show; i++ {
-		ln := tab.lines[(first+i)%tuiTabLines]
+		ln := &tab.lines[(first+i)%tuiTabLines]
 		t.appendChatLineLocked(&b, ln.stamp, ln.nick, ln.text)
 	}
 	t.appendStatusBarLocked(&b)
@@ -493,124 +1676,58 @@ func (t *ircTUI) fullRedrawLocked() {
 
 func (t *ircTUI) Resize() {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if !t.active {
-		return
-	}
-	t.querySizeLocked()
-	t.fullRedrawLocked()
-}
-
-func (t *ircTUI) findDMTabLocked(peer string) int {
-	for i := 1; i < tuiMaxTabs; i++ {
-		if t.tabs[i].used && strings.EqualFold(t.tabs[i].name, peer) {
-			return i
-		}
-	}
-	return -1
-}
-
-func (t *ircTUI) openDMTabLocked(peer string) int {
-	if idx := t.findDMTabLocked(peer); idx >= 0 {
-		return idx
-	}
-	for i := 1; i < tuiMaxTabs; i++ {
-		if !t.tabs[i].used {
-			t.tabs[i] = tuiTab{used: true, isDM: true, name: peer}
-			return i
-		}
-	}
-	return -1
-}
-
-func (t *ircTUI) switchTabLocked(idx int) {
-	if idx < 0 || idx >= tuiMaxTabs || !t.tabs[idx].used {
-		return
-	}
-	t.curTab = idx
-	t.tabs[idx].unread = false
 	if t.active {
 		t.fullRedrawLocked()
 	}
+	t.mu.Unlock()
 }
 
-func (t *ircTUI) cycleTabLocked(dir int) {
-	for step := 1; step <= tuiMaxTabs; step++ {
-		var cand int
-		if dir >= 0 {
-			cand = (t.curTab + step) % tuiMaxTabs
-		} else {
-			cand = (t.curTab + tuiMaxTabs - (step % tuiMaxTabs)) % tuiMaxTabs
-		}
-		if t.tabs[cand].used {
-			if cand != t.curTab {
-				t.switchTabLocked(cand)
-			}
-			return
-		}
-	}
-}
-
-func (t *ircTUI) appendTabMsgLocked(tabIdx int, ts int64, nick, text string) error {
+func (t *ircTUI) appendTabMsgLocked(tabIdx int, stamp int64, sn, st string) {
 	if tabIdx < 0 || tabIdx >= tuiMaxTabs || !t.tabs[tabIdx].used {
-		return nil
+		return
 	}
 	tab := &t.tabs[tabIdx]
-	tab.lines[tab.head] = tuiLine{stamp: ts, nick: nick, text: text}
+	tab.lines[tab.head] = tuiLine{stamp: stamp, nick: sn, text: st}
 	tab.head = (tab.head + 1) % tuiTabLines
 	if tab.count < tuiTabLines {
 		tab.count++
 	}
 
 	if !t.active {
-		if !tab.isDM {
-			stamp := time.Unix(ts, 0).UTC().Format("2006-01-02 15:04:05Z")
-			_, err := fmt.Fprintf(t.out, "[%s] %s: %s\n", stamp, nick, text)
-			return err
+		if sn == "*" {
+			_, _ = fmt.Fprintf(t.out, "[%s] * %s\n", tab.name, st)
+		} else if tab.isDM {
+			_, _ = fmt.Fprintf(t.out, "[DM @%s] %s: %s\n", tab.name, sn, st)
+		} else {
+			_, _ = fmt.Fprintf(t.out, "[%s] %s: %s\n", tab.name, sn, st)
 		}
-		if nick == "*" {
-			_, err := fmt.Fprintf(t.out, "[DM @%s] * %s\n", tab.name, text)
-			return err
-		}
-		_, err := fmt.Fprintf(t.out, "[DM @%s] %s: %s\n", tab.name, nick, text)
-		return err
+		return
 	}
 
 	if tabIdx == t.curTab {
 		var b bytes.Buffer
-		b.Grow(len(nick) + len(text) + len(t.input) + 256)
-		t.appendChatLineLocked(&b, ts, nick, text)
+		t.appendChatLineLocked(&b, stamp, sn, st)
 		t.appendInputBarLocked(&b)
-		_, err := t.out.Write(b.Bytes())
-		return err
+		_, _ = t.out.Write(b.Bytes())
+	} else {
+		tab.unread = true
+		t.redrawBarsLocked()
 	}
-	tab.unread = true
-	t.redrawBarsLocked()
-	return nil
-}
-
-func (t *ircTUI) PrintGeneralChat(ts int64, nick, text string) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.appendTabMsgLocked(0, ts, nick, text)
 }
 
 func (t *ircTUI) PrintSysTab(tabIdx int, msg string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	_ = t.appendTabMsgLocked(tabIdx, time.Now().Unix(), "*", msg)
+	t.appendTabMsgLocked(tabIdx, time.Now().Unix(), "*", msg)
+	t.mu.Unlock()
 }
 
 func (t *ircTUI) PrintSys(msg string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	_ = t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", msg)
+	t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", msg)
+	t.mu.Unlock()
 }
 
-func (t *ircTUI) SetTransport(isP2P bool, addr string) {
-	if t == nil {
-		return
-	}
+func (t *ircTUI) SetTransport(isP2P bool) {
 	t.mu.Lock()
 	if !t.active {
 		t.mu.Unlock()
@@ -618,406 +1735,54 @@ func (t *ircTUI) SetTransport(isP2P bool, addr string) {
 	}
 	t.isP2P = isP2P
 	t.redrawBarsLocked()
-	var msg string
-	if isP2P && addr != "" {
-		msg = "transport upgraded: direct P2P (" + addr + ")"
-	} else if isP2P {
-		msg = "transport upgraded: direct P2P"
+	if isP2P {
+		t.appendTabMsgLocked(0, time.Now().Unix(), "*", "transport upgraded: direct P2P")
 	} else {
-		msg = "transport fallback: DERP relay"
+		t.appendTabMsgLocked(0, time.Now().Unix(), "*", "transport fallback: DERP relay")
 	}
-	_ = t.appendTabMsgLocked(0, time.Now().Unix(), "*", msg)
 	t.mu.Unlock()
 }
 
-func (t *ircTUI) HandleDMFrame(payload []byte) {
-	if len(payload) < 2 {
-		return
-	}
-	fnLen := int(payload[0])
-	if fnLen == 0 || fnLen > relayRoomMaxNick || 1+fnLen >= len(payload) {
-		return
-	}
-	from := relayRoomSanitizeText(string(payload[1 : 1+fnLen]))
-	if !validRelayRoomNick([]byte(from)) {
-		return
-	}
-	body := payload[1+fnLen:]
-	sub := body[0]
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := time.Now().Unix()
-
-	switch sub {
-	case dmSubOffline:
-		idx := t.findDMTabLocked(from)
-		if idx >= 0 && t.tabs[idx].dm.state == dmStateOutgoing {
-			t.tabs[idx].dm.clear()
-		}
-		targetTab := 0
-		if idx >= 0 {
-			targetTab = idx
-		}
-		_ = t.appendTabMsgLocked(targetTab, now, "*", from+" is not online")
-		if t.active {
-			t.redrawBarsLocked()
-		}
-
-	case dmSubOffer:
-		if len(body) != dmOfferLen {
-			return
-		}
-		idx := t.openDMTabLocked(from)
-		if idx < 0 {
-			_ = t.appendTabMsgLocked(0, now, "*", "DM offer from "+from+" ignored (max tabs open; /close one first)")
-			return
-		}
-		if err := t.tabs[idx].dm.storeOffer(body); err != nil {
-			return
-		}
-		notice := fmt.Sprintf("%s wants a PQ E2EE DM - type /accept %s or /decline %s", from, from, from)
-		_ = t.appendTabMsgLocked(idx, now, "*", notice)
-		if t.curTab != idx {
-			_ = t.appendTabMsgLocked(0, now, "*", notice)
-		}
-		if t.active {
-			t.redrawBarsLocked()
-		}
-
-	case dmSubAccept:
-		if len(body) != dmAcceptLen {
-			return
-		}
-		idx := t.findDMTabLocked(from)
-		if idx < 0 {
-			return
-		}
-		if err := t.tabs[idx].dm.finishAccept(t.nick, from, body); err != nil {
-			_ = t.appendTabMsgLocked(idx, now, "*", "PQ DM handshake verification failed")
-			return
-		}
-		msg := fmt.Sprintf("PQ E2EE DM active with %s (X25519+ML-KEM-768) | Safety code: %s", from, t.tabs[idx].dm.sas)
-		_ = t.appendTabMsgLocked(idx, now, "*", msg)
-		if t.active {
-			t.redrawBarsLocked()
-		}
-
-	case dmSubDecline:
-		if len(body) != dmCtrlLen {
-			return
-		}
-		idx := t.findDMTabLocked(from)
-		if idx < 0 || t.tabs[idx].dm.state == dmStateNone {
-			return
-		}
-		if subtle.ConstantTimeCompare(body[1:1+dmSIDLen], t.tabs[idx].dm.sid[:]) != 1 {
-			return
-		}
-		t.tabs[idx].dm.clear()
-		_ = t.appendTabMsgLocked(idx, now, "*", from+" declined your DM request")
-		if t.active {
-			t.redrawBarsLocked()
-		}
-
-	case dmSubClose:
-		if len(body) != dmCtrlLen {
-			return
-		}
-		idx := t.findDMTabLocked(from)
-		if idx < 0 || t.tabs[idx].dm.state == dmStateNone {
-			return
-		}
-		if subtle.ConstantTimeCompare(body[1:1+dmSIDLen], t.tabs[idx].dm.sid[:]) != 1 {
-			return
-		}
-		t.tabs[idx].dm.clear()
-		_ = t.appendTabMsgLocked(idx, now, "*", from+" closed the PQ DM session")
-		if t.active {
-			t.redrawBarsLocked()
-		}
-
-	case dmSubMsg:
-		if len(body) <= dmMsgOverhead {
-			return
-		}
-		idx := t.findDMTabLocked(from)
-		if idx < 0 || t.tabs[idx].dm.state != dmStateActive {
-			return
-		}
-		pt, err := t.tabs[idx].dm.decrypt(body)
-		if err != nil {
-			return
-		}
-		clean := relayRoomSanitizeText(string(pt))
-		zeroBytes(pt)
-		_ = t.appendTabMsgLocked(idx, now, from, clean)
-	}
-}
-
-func (t *ircTUI) SubmitLine(line []byte, sendRoom func([]byte) error, sendDM func(target string, body []byte) error, sendUsers func() error) error {
-	if len(line) == 0 {
-		return nil
-	}
-	if len(line) > relayRoomMaxMsg {
-		line = line[:relayRoomMaxMsg]
-	}
-	s := string(line)
-
-	if strings.HasPrefix(s, "/") {
-		fields := strings.Fields(s)
-		cmd := fields[0]
-		arg := ""
-		if len(fields) >= 2 {
-			arg = fields[1]
-		}
-
-		switch cmd {
-		case "/dm", "/msg":
-			if arg == "" || !validRelayRoomNick([]byte(arg)) {
-				t.PrintSys("usage: /dm <nick>")
-				return nil
-			}
-			if strings.EqualFold(arg, t.nick) {
-				t.PrintSys("cannot start a DM with yourself")
-				return nil
-			}
-			t.mu.Lock()
-			idx := t.openDMTabLocked(arg)
-			if idx < 0 {
-				_ = t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", "max DM tabs open (use /close on an existing DM)")
-				t.mu.Unlock()
-				return nil
-			}
-			if t.tabs[idx].dm.state == dmStateActive {
-				t.switchTabLocked(idx)
-				msg := fmt.Sprintf("already in PQ E2EE DM with %s | Safety code: %s", t.tabs[idx].name, t.tabs[idx].dm.sas)
-				_ = t.appendTabMsgLocked(idx, time.Now().Unix(), "*", msg)
-				t.mu.Unlock()
-				return nil
-			}
-			offer, err := t.tabs[idx].dm.createOffer()
-			target := t.tabs[idx].name
-			if err != nil {
-				_ = t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", "failed to generate PQ DM keys")
-				t.mu.Unlock()
-				return nil
-			}
-			t.switchTabLocked(idx)
-			_ = t.appendTabMsgLocked(idx, time.Now().Unix(), "*", "sent PQ DM request to "+target+" (waiting for /accept...)")
-			t.mu.Unlock()
-			err = sendDM(target, offer)
-			zeroBytes(offer)
-			return err
-
-		case "/accept":
-			t.mu.Lock()
-			idx := -1
-			if arg != "" {
-				idx = t.findDMTabLocked(arg)
-			} else {
-				for i := tuiMaxTabs - 1; i >= 1; i-- {
-					if t.tabs[i].used && t.tabs[i].dm.state == dmStateIncoming {
-						idx = i
-						break
-					}
-				}
-			}
-			if idx < 0 || t.tabs[idx].dm.state != dmStateIncoming {
-				_ = t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", "no pending DM request to accept")
-				t.mu.Unlock()
-				return nil
-			}
-			target := t.tabs[idx].name
-			acc, err := t.tabs[idx].dm.acceptOffer(target, t.nick)
-			if err != nil {
-				_ = t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", "failed to accept PQ DM handshake")
-				t.mu.Unlock()
-				return nil
-			}
-			t.switchTabLocked(idx)
-			msg := fmt.Sprintf("PQ E2EE DM active with %s (X25519+ML-KEM-768) | Safety code: %s", target, t.tabs[idx].dm.sas)
-			_ = t.appendTabMsgLocked(idx, time.Now().Unix(), "*", msg)
-			t.mu.Unlock()
-			err = sendDM(target, acc)
-			zeroBytes(acc)
-			return err
-
-		case "/decline":
-			t.mu.Lock()
-			idx := -1
-			if arg != "" {
-				idx = t.findDMTabLocked(arg)
-			} else {
-				for i := tuiMaxTabs - 1; i >= 1; i-- {
-					if t.tabs[i].used && t.tabs[i].dm.state == dmStateIncoming {
-						idx = i
-						break
-					}
-				}
-			}
-			if idx < 0 || t.tabs[idx].dm.state != dmStateIncoming {
-				_ = t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", "no pending DM request to decline")
-				t.mu.Unlock()
-				return nil
-			}
-			target := t.tabs[idx].name
-			var ctrl [dmCtrlLen]byte
-			ctrl[0] = dmSubDecline
-			copy(ctrl[1:], t.tabs[idx].dm.sid[:])
-			t.tabs[idx].dm.clear()
-			t.tabs[idx] = tuiTab{}
-			if t.curTab == idx {
-				t.switchTabLocked(0)
-			} else if t.active {
-				t.redrawBarsLocked()
-			}
-			_ = t.appendTabMsgLocked(0, time.Now().Unix(), "*", "declined DM request from "+target)
-			t.mu.Unlock()
-			return sendDM(target, ctrl[:])
-
-		case "/close":
-			t.mu.Lock()
-			if t.curTab == 0 {
-				_ = t.appendTabMsgLocked(0, time.Now().Unix(), "*", "already in #general (use Ctrl-C or Ctrl-D to exit)")
-				t.mu.Unlock()
-				return nil
-			}
-			tab := &t.tabs[t.curTab]
-			target := tab.name
-			sendCtrl := tab.dm.state != dmStateNone
-			var ctrl [dmCtrlLen]byte
-			if sendCtrl {
-				ctrl[0] = dmSubClose
-				copy(ctrl[1:], tab.dm.sid[:])
-			}
-			tab.dm.clear()
-			*tab = tuiTab{}
-			t.switchTabLocked(0)
-			_ = t.appendTabMsgLocked(0, time.Now().Unix(), "*", "closed DM with "+target)
-			t.mu.Unlock()
-			if sendCtrl {
-				return sendDM(target, ctrl[:])
-			}
-			return nil
-
-		case "/general", "/g":
-			t.mu.Lock()
-			t.switchTabLocked(0)
-			t.mu.Unlock()
-			return nil
-
-		case "/switch":
-			if arg == "" {
-				t.PrintSys("usage: /switch <nick>")
-				return nil
-			}
-			t.mu.Lock()
-			if strings.EqualFold(arg, "general") || strings.EqualFold(arg, "#general") {
-				t.switchTabLocked(0)
-				t.mu.Unlock()
-				return nil
-			}
-			idx := t.findDMTabLocked(arg)
-			if idx < 0 {
-				_ = t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", "no DM tab open for that nick")
-				t.mu.Unlock()
-				return nil
-			}
-			t.switchTabLocked(idx)
-			t.mu.Unlock()
-			return nil
-
-		case "/users", "/who":
-			if sendUsers != nil {
-				return sendUsers()
-			}
-			return nil
-
-		case "/help":
-			t.PrintSys("commands: /users, /dm <nick>, /accept [nick], /decline [nick], /close, /general | tabs: Tab, Ctrl-N, Ctrl-P")
-			return nil
-
-		default:
-			t.PrintSys("unknown command (try /help)")
-			return nil
-		}
-	}
-
-	t.mu.Lock()
-	cur := t.curTab
-	if cur == 0 {
-		t.mu.Unlock()
-		return sendRoom(line)
-	}
-	tab := &t.tabs[cur]
-	switch tab.dm.state {
-	case dmStateOutgoing:
-		_ = t.appendTabMsgLocked(cur, time.Now().Unix(), "*", "waiting for peer to /accept PQ DM...")
-		t.mu.Unlock()
-		return nil
-	case dmStateIncoming:
-		_ = t.appendTabMsgLocked(cur, time.Now().Unix(), "*", "type /accept to accept or /decline to reject this DM")
-		t.mu.Unlock()
-		return nil
-	case dmStateActive:
-		target := tab.name
-		enc, err := tab.dm.encrypt(line)
-		if err != nil {
-			_ = t.appendTabMsgLocked(cur, time.Now().Unix(), "*", "failed to encrypt DM")
-			t.mu.Unlock()
-			return nil
-		}
-		clean := relayRoomSanitizeText(string(line))
-		_ = t.appendTabMsgLocked(cur, time.Now().Unix(), t.nick, clean)
-		t.mu.Unlock()
-		err = sendDM(target, enc)
-		zeroBytes(enc)
-		return err
-	default:
-		_ = t.appendTabMsgLocked(cur, time.Now().Unix(), "*", "DM closed - run /dm <nick> to renegotiate or /close")
-		t.mu.Unlock()
-		return nil
-	}
-}
-
-func (t *ircTUI) ReadInput(in io.Reader, onLine func(line []byte) error) error {
+func (t *ircTUI) ReadInput(in io.Reader, onLine func([]byte) error) error {
 	var tmp [256]byte
 	for {
 		n, err := in.Read(tmp[:])
-		dirty := false
-		for i := 0; i < n; i++ {
-			b := tmp[i]
-			var toSend []byte
-			tooLong := false
-			ctrlC := false
-			ctrlD := false
-
+		if n > 0 {
+			var lines [][]byte
 			t.mu.Lock()
-			switch t.escState {
-			case 1:
-				if b == '[' {
-					t.escState = 2
-				} else if b == 'O' {
-					t.escState = 3
-				} else {
-					t.escState = 0
+			dirty := false
+			for i := 0; i < n; i++ {
+				b := tmp[i]
+				if t.escState == 1 {
+					if b == '[' {
+						t.escState = 2
+					} else if b == 'O' {
+						t.escState = 3
+					} else {
+						t.escState = 0
+					}
+					continue
 				}
-			case 2:
-				if b >= 0x40 && b <= 0x7e {
-					t.escState = 0
+				if t.escState == 2 {
+					if b >= 0x40 && b <= 0x7e {
+						t.escState = 0
+					}
+					continue
 				}
-			case 3:
-				t.escState = 0
-			default:
+				if t.escState == 3 {
+					t.escState = 0
+					continue
+				}
 				switch {
 				case b == 0x1b:
 					t.escState = 1
 				case b == 0x03:
-					ctrlC = true
+					t.mu.Unlock()
+					return errTUIInt
 				case b == 0x04:
 					if len(t.input) == 0 {
-						ctrlD = true
+						t.mu.Unlock()
+						return nil
 					}
 				case b == 0x09 || b == 0x0e:
 					t.cycleTabLocked(+1)
@@ -1027,10 +1792,11 @@ func (t *ircTUI) ReadInput(in io.Reader, onLine func(line []byte) error) error {
 					dirty = false
 				case b == '\r' || b == '\n':
 					if len(t.input) > 0 {
-						toSend = append([]byte(nil), t.input...)
+						cp := append([]byte(nil), t.input...)
+						zeroBytes(t.input)
 						t.input = t.input[:0]
-						t.redrawInputLocked()
-						dirty = false
+						lines = append(lines, cp)
+						dirty = true
 					}
 				case b == 0x7f || b == 0x08:
 					for len(t.input) > 0 && (t.input[len(t.input)-1]&0xc0) == 0x80 {
@@ -1041,6 +1807,7 @@ func (t *ircTUI) ReadInput(in io.Reader, onLine func(line []byte) error) error {
 					}
 					dirty = true
 				case b == 0x15:
+					zeroBytes(t.input)
 					t.input = t.input[:0]
 					dirty = true
 				case b == 0x17:
@@ -1052,40 +1819,27 @@ func (t *ircTUI) ReadInput(in io.Reader, onLine func(line []byte) error) error {
 					}
 					dirty = true
 				case b == 0x0c:
-					t.querySizeLocked()
 					t.fullRedrawLocked()
 					dirty = false
 				case b >= 0x20 && b != 0x7f:
 					if len(t.input) < relayRoomMaxMsg {
 						t.input = append(t.input, b)
 						dirty = true
-					} else {
-						tooLong = true
-						dirty = false
 					}
 				}
 			}
+			if dirty && t.active {
+				t.redrawInputLocked()
+			}
 			t.mu.Unlock()
 
-			if ctrlC {
-				return errTUIInt
-			}
-			if ctrlD {
-				return nil
-			}
-			if tooLong {
-				t.PrintSys("message too long (max 1024)")
-			}
-			if len(toSend) > 0 {
-				if sendErr := onLine(toSend); sendErr != nil {
-					return sendErr
+			for _, ln := range lines {
+				if lerr := onLine(ln); lerr != nil {
+					zeroBytes(ln)
+					return lerr
 				}
+				zeroBytes(ln)
 			}
-		}
-		if dirty {
-			t.mu.Lock()
-			t.redrawInputLocked()
-			t.mu.Unlock()
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {

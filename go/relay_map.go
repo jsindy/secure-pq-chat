@@ -12,9 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"tailscale.com/tailcfg"
 )
+
+const defaultDERPMapURL = "https://tailcat.dev/derpmap.json"
 
 type relayMapEndpoint struct {
 	derpURL  string
@@ -22,6 +22,24 @@ type relayMapEndpoint struct {
 	ipv4     string
 	ipv6     string
 	stunPort uint16
+}
+
+type derpMapJSON struct {
+	Regions map[string]*derpRegionJSON `json:"Regions"`
+}
+
+type derpRegionJSON struct {
+	Nodes []*derpNodeJSON `json:"Nodes"`
+}
+
+type derpNodeJSON struct {
+	HostName string `json:"HostName"`
+	CertName string `json:"CertName"`
+	IPv4     string `json:"IPv4"`
+	IPv6     string `json:"IPv6"`
+	DERPPort int    `json:"DERPPort"`
+	STUNPort int    `json:"STUNPort"`
+	STUNOnly bool   `json:"STUNOnly"`
 }
 
 func relayEndpointForRegion(ctx context.Context, mapURL string, region uint16, cfg *tls.Config) (relayMapEndpoint, error) {
@@ -35,8 +53,14 @@ func relayEndpointForRegion(ctx context.Context, mapURL string, region uint16, c
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = cfg
 	defer tr.CloseIdleConnections()
-	h := &http.Client{Transport: tr, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("relay map redirect refused") }}
-	r, err := http.NewRequestWithContext(ctx, "GET", mapURL, nil)
+	h := &http.Client{
+		Transport: tr,
+		Timeout:   8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("relay map redirect refused")
+		},
+	}
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, mapURL, nil)
 	if err != nil {
 		return relayMapEndpoint{}, err
 	}
@@ -45,18 +69,18 @@ func relayEndpointForRegion(ctx context.Context, mapURL string, region uint16, c
 		return relayMapEndpoint{}, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 {
+	if res.StatusCode != http.StatusOK {
 		return relayMapEndpoint{}, errors.New("relay map not available")
 	}
 	buf, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil || len(buf) > 1<<20 {
 		return relayMapEndpoint{}, errors.New("relay map exceeds read limit")
 	}
-	var dm tailcfg.DERPMap
+	var dm derpMapJSON
 	if json.Unmarshal(buf, &dm) != nil {
 		return relayMapEndpoint{}, errors.New("invalid relay map JSON")
 	}
-	rr := dm.Regions[tailcfg.DERPRegionID(region)]
+	rr := dm.Regions[strconv.Itoa(int(region))]
 	if rr == nil {
 		return relayMapEndpoint{}, errors.New("relay region missing from trusted map")
 	}
@@ -67,12 +91,12 @@ func relayEndpointForRegion(ctx context.Context, mapURL string, region uint16, c
 		if n == nil || n.STUNOnly {
 			continue
 		}
-		h := n.HostName
-		if len(h) < 1 || len(h) > 253 || strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") ||
-			strings.IndexFunc(h, func(c rune) bool {
+		host := n.HostName
+		if len(host) < 1 || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") ||
+			strings.IndexFunc(host, func(c rune) bool {
 				return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-')
 			}) >= 0 ||
-			n.CertName != "" && n.CertName != h {
+			n.CertName != "" && n.CertName != host {
 			continue
 		}
 		port := n.DERPPort
@@ -89,8 +113,8 @@ func relayEndpointForRegion(ctx context.Context, mapURL string, region uint16, c
 			stunPort = uint16(n.STUNPort)
 		}
 		ep := relayMapEndpoint{
-			derpURL:  (&url.URL{Scheme: "https", Host: net.JoinHostPort(h, strconv.Itoa(port)), Path: "/derp"}).String(),
-			host:     h,
+			derpURL:  (&url.URL{Scheme: "https", Host: net.JoinHostPort(host, strconv.Itoa(port)), Path: "/derp"}).String(),
+			host:     host,
 			stunPort: stunPort,
 		}
 		if ip4 := net.ParseIP(n.IPv4); ip4 != nil && ip4.To4() != nil {

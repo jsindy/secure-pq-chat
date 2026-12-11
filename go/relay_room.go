@@ -6,74 +6,76 @@ import (
 	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	relayRoomWireName       = "relay-v3"
-	relayRoomHistoryChannel = "#general"
-
 	relayRoomFrameHeaderLen = 3
-	relayRoomMaxPayload     = 1536
+	relayRoomMaxPayload     = 2048
 	relayRoomMaxMsg         = 1024
-	relayRoomMaxNick        = 20
-	relayRoomMaxWireNick    = 32
 	relayRoomMaxPass        = 256
 	relayRoomMaxClients     = 16
-	relayRoomHistoryLimit   = 100
-	relayRoomMaxUnixSec     = 253402300799 // 9999-12-31T23:59:59Z
+	relayRoomMaxChannels    = 16
+	relayRoomRateLimitPerS  = 256
 
-	relayRoomOutQueueFrames = 160    // fits 'O' + 100 'H' + 'D' + live headroom
-	relayRoomOutQueueBytes  = 163840 // 160 KiB bounded output buffer per peer
+	relayRoomOutQueueFrames = 192
+	relayRoomOutQueueBytes  = 262144
 
-	relayRoomAuthTimeout    = 5 * time.Second
-	relayRoomIOTimeout      = 5 * time.Second
-	relayRoomErrFlushTime   = 250 * time.Millisecond
-	relayRoomEOFEchoGrace   = 8 * time.Second
-	relayRoomAuthFailWindow = time.Minute
-	relayRoomAuthFailLimit  = 64
+	relayRoomAuthTimeout        = 5 * time.Second
+	relayRoomIOTimeout          = 5 * time.Second
+	relayRoomErrFlushTime       = 250 * time.Millisecond
+	relayRoomEOFFlushGrace      = 250 * time.Millisecond
+	relayRoomAuthFailWindow    = time.Minute
+	relayRoomAuthFailPeerLimit = 5
+	relayRoomMaxTrackedAuth    = 1024
 
-	relayFrameAuth        byte = 'A'
-	relayFrameAuthOK      byte = 'O'
-	relayFrameHistory     byte = 'H'
-	relayFrameHistoryDone byte = 'D'
-	relayFrameUserMsg     byte = 'M'
-	relayFrameLiveChat    byte = 'C'
-	relayFrameDM          byte = 'P'
-	relayFrameUsers       byte = 'U'
-	relayFrameError       byte = 'E'
+	relayFrameAuth     byte = 'A'
+	relayFrameAuthOK   byte = 'O'
+	relayFramePeerJoin byte = 'J'
+	relayFramePeerPart byte = 'L'
+	relayFramePairHS   byte = 'K'
+	relayFramePairMsg  byte = 'P'
+	relayFrameChanJoin byte = '+'
+	relayFrameChanPart byte = '-'
+	relayFrameChanMsg  byte = 'C'
+	relayFrameP2PCand  byte = 'X'
+	relayFrameError    byte = 'E'
 )
 
-// relayRoom hosts a single shared relay chat room using the v3 binary wire
-// framing over already-authenticated hybrid TLS connections provided by the
-// caller.
+type authFailBucket struct {
+	window time.Time
+	count  int
+}
+
+// relayRoom is a headless, blind v4 room router. It verifies room admission
+// passwords and routes opaque peer_id / chan_id frames without ever seeing
+// nicknames, channel names, or message plaintext, and writes nothing to disk.
 type relayRoom struct {
 	authKey [32]byte
 	authTag [sha256.Size]byte
-	hist    *historyStore
 
 	mu         sync.Mutex
 	clients    map[*relayRoomClient]struct{}
-	nicks      map[string]*relayRoomClient // lowercase nick -> active client
-	peerNicks  map[[32]byte]string         // DERP peer key -> display nick
-	authWindow time.Time
-	authFails  int
+	byPeerID   map[[e2eePeerIDLen]byte]*relayRoomClient
+	derpLabels map[[32]byte]string
+	authPeers  map[[32]byte]authFailBucket
 }
 
 type relayRoomClient struct {
 	conn      net.Conn
 	out       *relayRoomOutQueue
-	nick      string
-	nickLower string
+	peerID    [e2eePeerIDLen]byte
+	derpPub   [32]byte
+	bundle    [e2eePrekeyBundleLen]byte
+	channels  map[[e2eeChanIDLen]byte]struct{}
 	msgWindow time.Time
 	msgCount  int
 	closeOnce sync.Once
@@ -180,17 +182,15 @@ func (cl *relayRoomClient) writeLoop(done chan<- struct{}) {
 	}
 }
 
-// newRelayRoom constructs a host-side single shared room using a per-room
-// random HMAC-SHA256 commitment for constant-time join passphrase verification.
-func newRelayRoom(password []byte, hist *historyStore) (*relayRoom, error) {
-	if len(password) == 0 || len(password) > relayRoomMaxPass {
+func newRelayRoom(password []byte) (*relayRoom, error) {
+	if len(password) < minJoinPasswordBytes || len(password) > relayRoomMaxPass {
 		return nil, errors.New("invalid room password length")
 	}
 	r := &relayRoom{
-		hist:      hist,
-		clients:   make(map[*relayRoomClient]struct{}, relayRoomMaxClients),
-		nicks:     make(map[string]*relayRoomClient, relayRoomMaxClients),
-		peerNicks: make(map[[32]byte]string, relayRoomMaxClients),
+		clients:    make(map[*relayRoomClient]struct{}, relayRoomMaxClients),
+		byPeerID:   make(map[[e2eePeerIDLen]byte]*relayRoomClient, relayRoomMaxClients),
+		derpLabels: make(map[[32]byte]string, relayRoomMaxClients),
+		authPeers:  make(map[[32]byte]authFailBucket),
 	}
 	if _, err := cryptorand.Read(r.authKey[:]); err != nil {
 		return nil, fmt.Errorf("initializing room auth key: %w", err)
@@ -208,28 +208,180 @@ func (r *relayRoom) verifyPassword(pw []byte) bool {
 	mac.Sum(sum[:0])
 	ok := subtle.ConstantTimeCompare(sum[:], r.authTag[:]) == 1
 	zeroBytes(sum[:])
-	return ok && len(pw) > 0 && len(pw) <= relayRoomMaxPass
+	return ok && len(pw) >= minJoinPasswordBytes && len(pw) <= relayRoomMaxPass
 }
 
-func (r *relayRoom) nickForPeer(peerPub [32]byte) string {
+func (r *relayRoom) peerLabelForDERP(peerPub [32]byte) string {
 	r.mu.Lock()
-	nick := r.peerNicks[peerPub]
+	lbl := r.derpLabels[peerPub]
 	r.mu.Unlock()
-	return nick
+	return lbl
 }
 
-// serve authenticates and handles one already-verified TLS client connection
-// until the peer disconnects, stalls, violates the wire protocol, or ctx ends.
-func (r *relayRoom) serve(ctx context.Context, c net.Conn) {
-	r.servePeer(ctx, c, [32]byte{}, nil)
+func (r *relayRoom) broadcastP2PCands(payload []byte) {
+	if len(payload) == 0 || len(payload) > relayRoomMaxPayload {
+		return
+	}
+	frame := encodeRelayFrame(relayFrameP2PCand, payload)
+	r.mu.Lock()
+	for cl := range r.clients {
+		_ = cl.out.enqueue(frame)
+	}
+	r.mu.Unlock()
+}
+
+func (r *relayRoom) checkAuthAllowedLocked(derpPub [32]byte, now time.Time) bool {
+	if b, ok := r.authPeers[derpPub]; ok {
+		if now.Sub(b.window) >= relayRoomAuthFailWindow {
+			delete(r.authPeers, derpPub)
+		} else if b.count >= relayRoomAuthFailPeerLimit {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *relayRoom) recordAuthFailLocked(derpPub [32]byte, now time.Time) {
+	if len(r.authPeers) >= relayRoomMaxTrackedAuth {
+		for k, v := range r.authPeers {
+			if now.Sub(v.window) >= relayRoomAuthFailWindow {
+				delete(r.authPeers, k)
+			}
+		}
+		if len(r.authPeers) >= relayRoomMaxTrackedAuth {
+			for k := range r.authPeers {
+				delete(r.authPeers, k)
+				break
+			}
+		}
+	}
+	b := r.authPeers[derpPub]
+	if b.window.IsZero() || now.Sub(b.window) >= relayRoomAuthFailWindow {
+		b = authFailBucket{window: now, count: 1}
+	} else {
+		b.count++
+	}
+	r.authPeers[derpPub] = b
+}
+
+func (r *relayRoom) allocPeerIDLocked() ([e2eePeerIDLen]byte, bool) {
+	var id [e2eePeerIDLen]byte
+	for i := 0; i < 16; i++ {
+		if _, err := cryptorand.Read(id[:]); err != nil {
+			return id, false
+		}
+		if id == [e2eePeerIDLen]byte{} {
+			continue
+		}
+		if _, exists := r.byPeerID[id]; !exists {
+			return id, true
+		}
+	}
+	return [e2eePeerIDLen]byte{}, false
+}
+
+func encodePeerJoinFrame(peerID [e2eePeerIDLen]byte, bundle [e2eePrekeyBundleLen]byte) []byte {
+	body := make([]byte, e2eePeerIDLen+e2eePrekeyBundleLen)
+	copy(body[:e2eePeerIDLen], peerID[:])
+	copy(body[e2eePeerIDLen:], bundle[:])
+	return encodeRelayFrame(relayFramePeerJoin, body)
+}
+
+func (r *relayRoom) admitClient(cl *relayRoomClient, derpPub [32]byte, bundle [e2eePrekeyBundleLen]byte, authOK bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now()
+	if !r.checkAuthAllowedLocked(derpPub, now) {
+		return false
+	}
+	if !authOK {
+		r.recordAuthFailLocked(derpPub, now)
+		return false
+	}
+	delete(r.authPeers, derpPub)
+
+	if len(r.clients) >= relayRoomMaxClients {
+		return false
+	}
+	peerID, ok := r.allocPeerIDLocked()
+	if !ok {
+		return false
+	}
+	cl.peerID = peerID
+	cl.derpPub = derpPub
+	cl.bundle = bundle
+	cl.channels = make(map[[e2eeChanIDLen]byte]struct{}, 4)
+
+	if !cl.out.enqueue(encodeRelayFrame(relayFrameAuthOK, peerID[:])) {
+		return false
+	}
+	for other := range r.clients {
+		if !cl.out.enqueue(encodePeerJoinFrame(other.peerID, other.bundle)) {
+			return false
+		}
+	}
+
+	joinFrame := encodePeerJoinFrame(cl.peerID, cl.bundle)
+	for other := range r.clients {
+		if !other.out.enqueue(joinFrame) {
+			r.dropPeerLocked(other)
+		}
+	}
+
+	r.clients[cl] = struct{}{}
+	r.byPeerID[peerID] = cl
+	if derpPub != [32]byte{} {
+		r.derpLabels[derpPub] = formatPeerIDShort(peerID)
+	}
+	fmt.Fprintf(os.Stderr, "* peer %s admitted (blind router)\n", formatPeerIDShort(peerID))
+	return true
+}
+
+func (r *relayRoom) dropPeerLocked(cl *relayRoomClient) {
+	queue := []*relayRoomClient{cl}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if _, ok := r.clients[cur]; !ok {
+			continue
+		}
+		delete(r.clients, cur)
+		delete(r.byPeerID, cur.peerID)
+		if cur.derpPub != [32]byte{} {
+			delete(r.derpLabels, cur.derpPub)
+		}
+		cur.close()
+		fmt.Fprintf(os.Stderr, "* peer %s left\n", formatPeerIDShort(cur.peerID))
+		leaveFrame := encodeRelayFrame(relayFramePeerPart, cur.peerID[:])
+		for peer := range r.clients {
+			if !peer.out.enqueue(leaveFrame) {
+				queue = append(queue, peer)
+			}
+		}
+	}
+}
+
+func (r *relayRoom) removeClient(cl *relayRoomClient) {
+	r.mu.Lock()
+	r.dropPeerLocked(cl)
+	r.mu.Unlock()
+}
+
+func (cl *relayRoomClient) allowFrameLocked(now time.Time) bool {
+	if cl.msgWindow.IsZero() || now.Sub(cl.msgWindow) >= time.Second {
+		cl.msgWindow = now
+		cl.msgCount = 0
+	}
+	cl.msgCount++
+	return cl.msgCount <= relayRoomRateLimitPerS
 }
 
 func (r *relayRoom) servePeer(ctx context.Context, c net.Conn, peerPub [32]byte, p2p *relayP2PLink) {
-	if c == nil {
-		return
-	}
-	if r == nil {
-		_ = c.Close()
+	if c == nil || r == nil {
+		if c != nil {
+			_ = c.Close()
+		}
 		return
 	}
 	if ctx == nil {
@@ -255,59 +407,62 @@ func (r *relayRoom) servePeer(ctx context.Context, c net.Conn, peerPub [32]byte,
 	}()
 	defer cl.close()
 
-	// Auth phase: bounded deadline, validate framing/length/room/nick/password
-	// and room capacity before sending any accept or history frames.
 	authDeadline := time.Now().Add(relayRoomAuthTimeout)
-	frameType, payload, err := readRelayFrame(c, authDeadline, 0)
+	ft, payload, err := readRelayFrame(c, authDeadline, 0)
 	if err != nil {
 		return
 	}
-	if frameType != relayFrameAuth || len(payload) < 4 {
+	r.mu.Lock()
+	authAllowed := r.checkAuthAllowedLocked(peerPub, time.Now())
+	r.mu.Unlock()
+	if !authAllowed {
 		zeroBytes(payload)
 		writeRelayErrorBestEffort(c)
 		return
 	}
-	roomLen := int(payload[0])
-	nickLen := int(payload[1])
-	passLen := int(binary.BigEndian.Uint16(payload[2:4]))
-	if 4+roomLen+nickLen+passLen != len(payload) {
+	if ft != relayFrameAuth || len(payload) < 2+e2eePrekeyBundleLen {
 		zeroBytes(payload)
+		r.mu.Lock()
+		r.recordAuthFailLocked(peerPub, time.Now())
+		r.mu.Unlock()
 		writeRelayErrorBestEffort(c)
 		return
 	}
-
-	roomBytes := payload[4 : 4+roomLen]
-	nickBytes := payload[4+roomLen : 4+roomLen+nickLen]
-	passBytes := payload[4+roomLen+nickLen:]
-
-	roomOK := len(roomBytes) == len(relayRoomWireName) &&
-		subtle.ConstantTimeCompare(roomBytes, []byte(relayRoomWireName)) == 1
-	nickOK := validRelayRoomNick(nickBytes)
+	passLen := int(binary.BigEndian.Uint16(payload[0:2]))
+	if passLen < minJoinPasswordBytes || passLen > relayRoomMaxPass || 2+passLen+e2eePrekeyBundleLen != len(payload) {
+		zeroBytes(payload)
+		r.mu.Lock()
+		r.recordAuthFailLocked(peerPub, time.Now())
+		r.mu.Unlock()
+		writeRelayErrorBestEffort(c)
+		return
+	}
+	passBytes := payload[2 : 2+passLen]
+	bundleBytes := payload[2+passLen:]
 	passOK := r.verifyPassword(passBytes)
-
-	var nick string
-	if nickOK {
-		nick = string(nickBytes)
+	_, bundleErr := parseAndVerifyPrekeyBundle(bundleBytes)
+	var bundle [e2eePrekeyBundleLen]byte
+	if bundleErr == nil {
+		copy(bundle[:], bundleBytes)
 	}
 	zeroBytes(payload)
 
-	if !r.admitClient(cl, nick, roomOK && nickOK && passOK) {
+	if !r.admitClient(cl, peerPub, bundle, passOK && bundleErr == nil) {
 		writeRelayErrorBestEffort(c)
 		return
 	}
 
 	if p2p != nil && peerPub != [32]byte{} {
-		r.mu.Lock()
-		r.peerNicks[peerPub] = nick
-		r.mu.Unlock()
-		fmt.Fprintf(os.Stderr, "peer %s: connected via DERP\n", nick)
-		p2p.EnablePeer(peerPub)
-		defer func() {
-			r.mu.Lock()
-			delete(r.peerNicks, peerPub)
-			r.mu.Unlock()
-			p2p.RemovePeer(peerPub)
-		}()
+		if tc, ok := c.(*tls.Conn); ok {
+			if p2pKey, kerr := exportRelayP2PKey(tc); kerr == nil {
+				p2p.EnablePeer(peerPub, p2pKey)
+				zeroBytes(p2pKey[:])
+				if cands := p2p.BuildLocalCands(); len(cands) > 0 {
+					_ = cl.out.enqueue(encodeRelayFrame(relayFrameP2PCand, cands))
+				}
+				defer p2p.RemovePeer(peerPub)
+			}
+		}
 	}
 
 	writerDone := make(chan struct{})
@@ -319,330 +474,181 @@ func (r *relayRoom) servePeer(ctx context.Context, c net.Conn, peerPub [32]byte,
 	}()
 
 	for {
-		ft, msgPayload, err := readRelayFrame(c, time.Time{}, relayRoomIOTimeout)
-		if err != nil {
+		frameType, body, readErr := readRelayFrame(c, time.Time{}, relayRoomIOTimeout)
+		if readErr != nil {
 			return
 		}
-		if ft == relayFrameUsers && len(msgPayload) == 0 {
-			if !r.handleUsersRequest(cl) {
-				return
-			}
-			continue
-		}
-		if ft == relayFrameDM && len(msgPayload) >= 2 && len(msgPayload) <= relayRoomMaxPayload {
-			if !r.handleDMRelay(cl, msgPayload) {
-				zeroBytes(msgPayload)
-				return
-			}
-			zeroBytes(msgPayload)
-			continue
-		}
-		if ft != relayFrameUserMsg || len(msgPayload) == 0 || len(msgPayload) > relayRoomMaxMsg {
-			r.removeClient(cl)
-			cl.out.enqueueAndDrainClose(encodeRelayFrame(relayFrameError, []byte("error")))
-			relayRoomWaitDrain(cl, writerDone)
+		if !r.handlePeerFrame(cl, frameType, body, p2p) {
+			zeroBytes(body)
 			return
 		}
-		cleanText := relayRoomSanitizeText(string(msgPayload))
-		if cleanText == "" {
-			continue
-		}
-		keep, drainErr := r.handleMessage(cl, cleanText)
-		if drainErr {
-			relayRoomWaitDrain(cl, writerDone)
-			return
-		}
-		if !keep {
-			return
-		}
+		zeroBytes(body)
 	}
 }
 
-func relayRoomWaitDrain(cl *relayRoomClient, writerDone <-chan struct{}) {
-	timer := time.NewTimer(relayRoomErrFlushTime)
-	defer timer.Stop()
-	select {
-	case <-writerDone:
-	case <-timer.C:
-		cl.close()
-		<-writerDone
-	}
-}
-
-func (r *relayRoom) admitClient(cl *relayRoomClient, nick string, authOK bool) bool {
+func (r *relayRoom) handlePeerFrame(cl *relayRoomClient, ft byte, body []byte, p2p *relayP2PLink) bool {
+	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	now := time.Now()
-	if r.authWindow.IsZero() || now.Sub(r.authWindow) >= relayRoomAuthFailWindow {
-		r.authWindow = now
-		r.authFails = 0
-	}
-	if r.authFails >= relayRoomAuthFailLimit {
+	if _, ok := r.clients[cl]; !ok {
 		return false
 	}
-	if !authOK {
-		r.authFails++
-		return false
-	}
-	if len(r.clients) >= relayRoomMaxClients {
-		return false
-	}
-	nickLower := strings.ToLower(nick)
-	if _, exists := r.nicks[nickLower]; exists {
+	if !cl.allowFrameLocked(now) {
 		return false
 	}
 
-	// Queue 'O', latest up to 100 'H' frames, and 'D' atomically before
-	// inserting cl into r.clients so live broadcasts always follow 'D'.
-	if !cl.out.enqueue(encodeRelayFrame(relayFrameAuthOK, nil)) {
-		return false
-	}
-	if r.hist != nil {
-		recs := r.hist.Replay(relayRoomHistoryChannel)
-		if len(recs) > relayRoomHistoryLimit {
-			recs = recs[len(recs)-relayRoomHistoryLimit:]
+	switch ft {
+	case relayFrameP2PCand:
+		if p2p != nil && cl.derpPub != [32]byte{} {
+			cp := append([]byte(nil), body...)
+			go p2p.AddPeerCands(cl.derpPub, cp)
 		}
-		for _, rec := range recs {
-			text := rec.Text
-			if rec.Kind == "ME" {
-				text = "* " + text
-			}
-			cleanNick := relayRoomSanitizeNickForWire(rec.Nick)
-			cleanText := relayRoomSanitizeText(text)
-			if cleanNick == "" || cleanText == "" {
+		return true
+
+	case relayFramePairHS, relayFramePairMsg:
+		if len(body) <= e2eePeerIDLen {
+			return false
+		}
+		var dstID [e2eePeerIDLen]byte
+		copy(dstID[:], body[:e2eePeerIDLen])
+		if dstID == cl.peerID {
+			return true
+		}
+		target := r.byPeerID[dstID]
+		if target == nil {
+			return true
+		}
+		fwd := make([]byte, len(body))
+		copy(fwd[:e2eePeerIDLen], cl.peerID[:])
+		copy(fwd[e2eePeerIDLen:], body[e2eePeerIDLen:])
+		frame := encodeRelayFrame(ft, fwd)
+		zeroBytes(fwd)
+		_ = target.out.enqueue(frame)
+		return true
+
+	case relayFrameChanJoin:
+		if len(body) != e2eeChanIDLen {
+			return false
+		}
+		var chanID [e2eeChanIDLen]byte
+		copy(chanID[:], body)
+		if _, already := cl.channels[chanID]; already {
+			return true
+		}
+		if len(cl.channels) >= relayRoomMaxChannels {
+			return true
+		}
+		cl.channels[chanID] = struct{}{}
+		notifyJoiner := make([]byte, e2eeChanIDLen+e2eePeerIDLen)
+		copy(notifyJoiner[:e2eeChanIDLen], chanID[:])
+		notifyOthers := make([]byte, e2eeChanIDLen+e2eePeerIDLen)
+		copy(notifyOthers[:e2eeChanIDLen], chanID[:])
+		copy(notifyOthers[e2eeChanIDLen:], cl.peerID[:])
+		otherFrame := encodeRelayFrame(relayFrameChanJoin, notifyOthers)
+
+		for peer := range r.clients {
+			if peer == cl {
 				continue
 			}
-			hFrame, ok := encodeRelayChatFrame(relayFrameHistory, rec.Timestamp, cleanNick, cleanText)
-			if !ok {
+			if _, in := peer.channels[chanID]; !in {
 				continue
 			}
-			if !cl.out.enqueue(hFrame) {
+			copy(notifyJoiner[e2eeChanIDLen:], peer.peerID[:])
+			if !cl.out.enqueue(encodeRelayFrame(relayFrameChanJoin, notifyJoiner)) {
 				return false
 			}
-		}
-	}
-	if !cl.out.enqueue(encodeRelayFrame(relayFrameHistoryDone, nil)) {
-		return false
-	}
-
-	cl.nick = nick
-	cl.nickLower = nickLower
-	r.clients[cl] = struct{}{}
-	r.nicks[nickLower] = cl
-	r.broadcastNoticeLocked(cl, nick+" joined")
-	return true
-}
-
-func (r *relayRoom) removeClient(cl *relayRoomClient) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, ok := r.clients[cl]; ok {
-		delete(r.clients, cl)
-		if r.nicks[cl.nickLower] == cl {
-			delete(r.nicks, cl.nickLower)
-		}
-		if cl.nick != "" {
-			r.broadcastNoticeLocked(nil, cl.nick+" left")
-		}
-	}
-}
-
-func (r *relayRoom) broadcastNoticeLocked(exclude *relayRoomClient, text string) {
-	fmt.Fprintf(os.Stderr, "* %s\n", text)
-	ts := time.Now().Unix()
-	if ts < 0 {
-		ts = 0
-	}
-	frame, ok := encodeRelayChatFrame(relayFrameLiveChat, ts, "*", text)
-	if !ok {
-		return
-	}
-	for peer := range r.clients {
-		if peer == exclude {
-			continue
-		}
-		if !peer.out.enqueue(frame) {
-			delete(r.clients, peer)
-			if r.nicks[peer.nickLower] == peer {
-				delete(r.nicks, peer.nickLower)
-			}
-			peer.close()
-		}
-	}
-}
-
-func (r *relayRoom) handleUsersRequest(cl *relayRoomClient) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, ok := r.clients[cl]; !ok {
-		return false
-	}
-	now := time.Now()
-	if cl.msgWindow.IsZero() || now.Sub(cl.msgWindow) >= time.Second {
-		cl.msgWindow = now
-		cl.msgCount = 0
-	}
-	cl.msgCount++
-	if cl.msgCount > 12 {
-		return false
-	}
-	nicks := make([]string, 0, len(r.clients))
-	for peer := range r.clients {
-		if peer.nick != "" {
-			nicks = append(nicks, peer.nick)
-		}
-	}
-	sort.Slice(nicks, func(i, j int) bool {
-		return strings.ToLower(nicks[i]) < strings.ToLower(nicks[j])
-	})
-	body := fmt.Sprintf("online (%d): %s", len(nicks), strings.Join(nicks, ", "))
-	if len(body) > relayRoomMaxMsg {
-		body = body[:relayRoomMaxMsg]
-	}
-	return cl.out.enqueue(encodeRelayFrame(relayFrameUsers, []byte(body)))
-}
-
-func (r *relayRoom) handleDMRelay(cl *relayRoomClient, payload []byte) bool {
-	if len(payload) < 2 {
-		return true
-	}
-	tnLen := int(payload[0])
-	if tnLen == 0 || tnLen > relayRoomMaxNick || 1+tnLen >= len(payload) {
-		return true
-	}
-	targetNick := payload[1 : 1+tnLen]
-	if !validRelayRoomNick(targetNick) {
-		return true
-	}
-	targetLower := strings.ToLower(string(targetNick))
-	if targetLower == cl.nickLower {
-		return true
-	}
-	body := payload[1+tnLen:]
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, ok := r.clients[cl]; !ok {
-		return false
-	}
-	now := time.Now()
-	if cl.msgWindow.IsZero() || now.Sub(cl.msgWindow) >= time.Second {
-		cl.msgWindow = now
-		cl.msgCount = 0
-	}
-	cl.msgCount++
-	if cl.msgCount > 12 {
-		return false
-	}
-	target := r.nicks[targetLower]
-	if target == nil {
-		off := make([]byte, 2+tnLen)
-		off[0] = byte(tnLen)
-		copy(off[1:1+tnLen], targetNick)
-		off[1+tnLen] = 0x06 // DM_OFFLINE
-		return cl.out.enqueue(encodeRelayFrame(relayFrameDM, off))
-	}
-	if 1+len(cl.nick)+len(body) > relayRoomMaxPayload {
-		return true
-	}
-	fwd := make([]byte, 1+len(cl.nick)+len(body))
-	fwd[0] = byte(len(cl.nick))
-	copy(fwd[1:1+len(cl.nick)], cl.nick)
-	copy(fwd[1+len(cl.nick):], body)
-	frame := encodeRelayFrame(relayFrameDM, fwd)
-	zeroBytes(fwd)
-	if !target.out.enqueue(frame) {
-		delete(r.clients, target)
-		if r.nicks[target.nickLower] == target {
-			delete(r.nicks, target.nickLower)
-		}
-		target.close()
-	}
-	return true
-}
-
-func (r *relayRoom) handleMessage(cl *relayRoomClient, cleanText string) (keepSender bool, drainErr bool) {
-	ts := time.Now().Unix()
-	if ts < 0 {
-		ts = 0
-	}
-	chatFrame, ok := encodeRelayChatFrame(relayFrameLiveChat, ts, cl.nick, cleanText)
-	if !ok {
-		return false, false
-	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if _, active := r.clients[cl]; !active {
-		return false, false
-	}
-
-	if r.hist != nil {
-		histText := clipUTF8(cleanText, maxTextBytes)
-		if histText != "" {
-			rec := historyRecord{
-				Channel:   relayRoomHistoryChannel,
-				Kind:      "MSG",
-				Nick:      cl.nick,
-				Text:      histText,
-				Timestamp: ts,
-			}
-			if err := r.hist.Append(rec); err != nil {
-				delete(r.clients, cl)
-				if r.nicks[cl.nickLower] == cl {
-					delete(r.nicks, cl.nickLower)
-				}
-				r.broadcastNoticeLocked(nil, cl.nick+" left")
-				cl.out.enqueueAndDrainClose(encodeRelayFrame(relayFrameError, []byte("error")))
-				return false, true
+			if !peer.out.enqueue(otherFrame) {
+				r.dropPeerLocked(peer)
 			}
 		}
-	}
+		return true
 
-	keepSender = true
-	for peer := range r.clients {
-		if !peer.out.enqueue(chatFrame) {
-			delete(r.clients, peer)
-			if r.nicks[peer.nickLower] == peer {
-				delete(r.nicks, peer.nickLower)
+	case relayFrameChanPart:
+		if len(body) != e2eeChanIDLen {
+			return false
+		}
+		var chanID [e2eeChanIDLen]byte
+		copy(chanID[:], body)
+		if _, in := cl.channels[chanID]; !in {
+			return true
+		}
+		delete(cl.channels, chanID)
+		note := make([]byte, e2eeChanIDLen+e2eePeerIDLen)
+		copy(note[:e2eeChanIDLen], chanID[:])
+		copy(note[e2eeChanIDLen:], cl.peerID[:])
+		partFrame := encodeRelayFrame(relayFrameChanPart, note)
+		for peer := range r.clients {
+			if _, in := peer.channels[chanID]; !in {
+				continue
 			}
+			if !peer.out.enqueue(partFrame) {
+				r.dropPeerLocked(peer)
+			}
+		}
+		return true
+
+	case relayFrameChanMsg:
+		// C->H: chan_id(16) || key_id(4) || seq(8) || ct
+		if len(body) <= e2eeChanIDLen+4+8+e2eeGCMTagLen || len(body)+e2eePeerIDLen > relayRoomMaxPayload {
+			return false
+		}
+		var chanID [e2eeChanIDLen]byte
+		copy(chanID[:], body[:e2eeChanIDLen])
+		if _, in := cl.channels[chanID]; !in {
+			return true
+		}
+		// H->C: chan_id(16) || src_peer_id(8) || key_id(4) || seq(8) || ct
+		fwd := make([]byte, len(body)+e2eePeerIDLen)
+		copy(fwd[:e2eeChanIDLen], chanID[:])
+		copy(fwd[e2eeChanIDLen:e2eeChanIDLen+e2eePeerIDLen], cl.peerID[:])
+		copy(fwd[e2eeChanIDLen+e2eePeerIDLen:], body[e2eeChanIDLen:])
+		frame := encodeRelayFrame(relayFrameChanMsg, fwd)
+		zeroBytes(fwd)
+		for peer := range r.clients {
 			if peer == cl {
-				keepSender = false
+				continue
 			}
-			peer.close()
+			if _, in := peer.channels[chanID]; !in {
+				continue
+			}
+			_ = peer.out.enqueue(frame)
 		}
+		return true
+
+	default:
+		return false
 	}
-	return keepSender, false
 }
 
-// runRelayRoomClient authenticates and runs a single-room relay client over an
-// already-verified hybrid TLS connection. It never writes room data to disk.
-func runRelayRoomClient(ctx context.Context, c net.Conn, nick string, password []byte, in io.Reader, out io.Writer) error {
-	return runRelayRoomClientWithP2P(ctx, c, nick, password, in, out, nil, [32]byte{})
-}
-
-func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, password []byte, in io.Reader, out io.Writer, p2p *relayP2PLink, hostKey [32]byte) error {
+// runRelayRoomClientWithP2P authenticates with the blind host and runs the
+// multi-channel E2EE & verified DM client strictly in memory.
+func runRelayRoomClientWithP2P(
+	ctx context.Context,
+	c net.Conn,
+	nick string,
+	password []byte,
+	localID *localIdentity,
+	trustedPeers [][32]byte,
+	in io.Reader,
+	out io.Writer,
+	p2p *relayP2PLink,
+	hostKey [32]byte,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if c == nil {
-		return errors.New("nil connection")
+	if c == nil || localID == nil {
+		return errors.New("nil connection or identity")
 	}
 	defer c.Close()
-
 	if out == nil {
 		out = io.Discard
 	}
-	if !validRelayRoomNick([]byte(nick)) {
+	if !validNick([]byte(nick)) {
 		return errors.New("invalid nick")
 	}
-	if len(password) == 0 || len(password) > relayRoomMaxPass {
+	if len(password) < minJoinPasswordBytes || len(password) > relayRoomMaxPass {
 		return errors.New("invalid password length")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 
 	done := make(chan struct{})
@@ -655,16 +661,12 @@ func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, pas
 		}
 	}()
 
-	// Send 'A' auth frame with internal constant room bytes, nick, and passphrase.
-	authBody := make([]byte, 4+len(relayRoomWireName)+len(nick)+len(password))
-	authBody[0] = byte(len(relayRoomWireName))
-	authBody[1] = byte(len(nick))
-	binary.BigEndian.PutUint16(authBody[2:4], uint16(len(password)))
-	off := 4
-	off += copy(authBody[off:], relayRoomWireName)
-	off += copy(authBody[off:], nick)
-	copy(authBody[off:], password)
-
+	// Send 'A' AUTH frame: pass_len(2) || password || prekey_bundle(1312) — NO nickname!
+	bundle := localID.EncodePrekeyBundle()
+	authBody := make([]byte, 2+len(password)+len(bundle))
+	binary.BigEndian.PutUint16(authBody[0:2], uint16(len(password)))
+	copy(authBody[2:], password)
+	copy(authBody[2+len(password):], bundle)
 	authFrame := encodeRelayFrame(relayFrameAuth, authBody)
 	zeroBytes(authBody)
 	err := relayRoomWriteAll(c, authFrame, relayRoomAuthTimeout)
@@ -676,7 +678,6 @@ func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, pas
 		return errors.New("authentication failed")
 	}
 
-	// Wait for empty 'O' accept frame before accepting history or sending messages.
 	ft, payload, err := readRelayFrame(c, time.Now().Add(relayRoomAuthTimeout), 0)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -684,31 +685,11 @@ func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, pas
 		}
 		return errors.New("authentication failed")
 	}
-	if ft == relayFrameError {
+	if ft == relayFrameError || ft != relayFrameAuthOK || len(payload) != e2eePeerIDLen {
 		return errors.New("authentication failed")
 	}
-	if ft != relayFrameAuthOK || len(payload) != 0 {
-		return errors.New("unexpected server response")
-	}
-
-	ui := newClientUI(in, out, nick)
-	defer ui.Close()
-	if p2p != nil && hostKey != [32]byte{} {
-		p2p.SetOnStatus(func(_ [32]byte, isP2P bool, addr string) {
-			if ui.IsTTY() {
-				ui.SetTransport(isP2P, addr)
-			} else if isP2P {
-				fmt.Fprintf(os.Stderr, "transport: P2P (%s)\n", addr)
-			} else {
-				fmt.Fprintln(os.Stderr, "transport: DERP (fallback)")
-			}
-		})
-		defer p2p.SetOnStatus(nil)
-		p2p.EnablePeer(hostKey)
-	}
-
-	histDoneCh := make(chan struct{})
-	remoteDone := make(chan error, 1)
+	var myPeerID [e2eePeerIDLen]byte
+	copy(myPeerID[:], payload)
 
 	var writeMu sync.Mutex
 	writeFrame := func(frameType byte, body []byte) error {
@@ -717,29 +698,48 @@ func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, pas
 		return relayRoomWriteAll(c, encodeRelayFrame(frameType, body), relayRoomIOTimeout)
 	}
 
-	var echoMu sync.Mutex
-	pendingEcho := 0
-	echoZeroCh := make(chan struct{}, 1)
+	ui := newClientUI(in, out, nick, myPeerID, localID, trustedPeers, writeFrame)
+	defer ui.Close()
 
-	writeChat := func(body []byte) (string, error) {
-		ts, rawNick, rawText, ok := decodeRelayChatPayload(body)
-		if !ok {
-			return "", errors.New("malformed chat frame")
+	if p2p != nil && hostKey != [32]byte{} {
+		if tc, ok := c.(*tls.Conn); ok {
+			if p2pKey, kerr := exportRelayP2PKey(tc); kerr == nil {
+				p2p.SetOnStatus(func(_ [32]byte, isP2P bool) {
+					if ui.IsTTY() {
+						ui.SetTransport(isP2P)
+					} else if isP2P {
+						fmt.Fprintln(os.Stderr, "transport: P2P")
+					} else {
+						fmt.Fprintln(os.Stderr, "transport: DERP (fallback)")
+					}
+				})
+				p2p.SetOnLocalCands(func(candPayload []byte) {
+					_ = writeFrame(relayFrameP2PCand, candPayload)
+				})
+				defer func() {
+					p2p.SetOnStatus(nil)
+					p2p.SetOnLocalCands(nil)
+				}()
+				p2p.EnablePeer(hostKey, p2pKey)
+				zeroBytes(p2pKey[:])
+				if cands := p2p.BuildLocalCands(); len(cands) > 0 {
+					_ = writeFrame(relayFrameP2PCand, cands)
+				}
+			}
 		}
-		if err := ui.PrintGeneralChat(ts, relayRoomSanitizeText(rawNick), relayRoomSanitizeText(rawText)); err != nil {
-			return "", err
-		}
-		return rawNick, nil
 	}
 
+	if err := ui.JoinChannel("#general"); err != nil {
+		return err
+	}
+	if ui.IsTTY() {
+		ui.PrintSysTab(0, fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)", nick, formatPeerIDShort(myPeerID)))
+	}
+
+	remoteDone := make(chan error, 1)
 	go func() {
-		histDone := false
 		for {
-			var hdrDeadline time.Time
-			if !histDone {
-				hdrDeadline = time.Now().Add(relayRoomAuthTimeout)
-			}
-			frameType, body, readErr := readRelayFrame(c, hdrDeadline, relayRoomIOTimeout)
+			frameType, body, readErr := readRelayFrame(c, time.Time{}, relayRoomIOTimeout)
 			if readErr != nil {
 				if errors.Is(readErr, io.EOF) {
 					remoteDone <- nil
@@ -749,51 +749,24 @@ func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, pas
 				return
 			}
 			switch frameType {
-			case relayFrameHistory:
-				if histDone {
-					remoteDone <- errors.New("unexpected history frame")
-					return
+			case relayFrameP2PCand:
+				if p2p != nil && hostKey != [32]byte{} {
+					p2p.AddPeerCands(hostKey, body)
 				}
-				if _, err := writeChat(body); err != nil {
-					remoteDone <- err
-					return
-				}
-			case relayFrameHistoryDone:
-				if histDone || len(body) != 0 {
-					remoteDone <- errors.New("invalid history complete frame")
-					return
-				}
-				histDone = true
-				if ui.IsTTY() {
-					ui.PrintSysTab(0, "connected via DERP - hybrid TLS (X25519MLKEM768) ready (type /help for DM & tab shortcuts)")
-				}
-				close(histDoneCh)
-			case relayFrameLiveChat:
-				msgNick, err := writeChat(body)
-				if err != nil {
-					remoteDone <- err
-					return
-				}
-				if strings.EqualFold(msgNick, nick) {
-					echoMu.Lock()
-					if pendingEcho > 0 {
-						pendingEcho--
-						if pendingEcho == 0 {
-							select {
-							case echoZeroCh <- struct{}{}:
-							default:
-							}
-						}
-					}
-					echoMu.Unlock()
-				}
-			case relayFrameDM:
-				ui.HandleDMFrame(body)
-				zeroBytes(body)
-			case relayFrameUsers:
-				if len(body) > 0 && len(body) <= relayRoomMaxMsg {
-					ui.PrintSys(relayRoomSanitizeText(string(body)))
-				}
+			case relayFramePeerJoin:
+				ui.HandlePeerJoin(body)
+			case relayFramePeerPart:
+				ui.HandlePeerLeave(body)
+			case relayFramePairHS:
+				ui.HandlePairHS(body)
+			case relayFramePairMsg:
+				ui.HandlePairMsg(body)
+			case relayFrameChanJoin:
+				ui.HandleChanPeerJoin(body)
+			case relayFrameChanPart:
+				ui.HandleChanPeerPart(body)
+			case relayFrameChanMsg:
+				ui.HandleChanMsg(body)
 			case relayFrameError:
 				remoteDone <- errors.New("server error")
 				return
@@ -801,6 +774,7 @@ func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, pas
 				remoteDone <- errors.New("unexpected frame type")
 				return
 			}
+			zeroBytes(body)
 		}
 	}()
 
@@ -817,26 +791,8 @@ func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, pas
 
 	inputDone := make(chan error, 1)
 	go func() {
-		sendRoom := func(line []byte) error {
-			echoMu.Lock()
-			pendingEcho++
-			echoMu.Unlock()
-			return writeFrame(relayFrameUserMsg, line)
-		}
-		sendDM := func(target string, body []byte) error {
-			env, ok := encodeDMEnvelope(target, body)
-			if !ok {
-				return nil
-			}
-			err := writeFrame(relayFrameDM, env)
-			zeroBytes(env)
-			return err
-		}
-		sendUsers := func() error {
-			return writeFrame(relayFrameUsers, nil)
-		}
 		onLine := func(line []byte) error {
-			return ui.SubmitLine(line, sendRoom, sendDM, sendUsers)
+			return ui.SubmitLine(line)
 		}
 		if ui.IsTTY() {
 			inputDone <- ui.ReadInput(in, onLine)
@@ -864,42 +820,15 @@ func runRelayRoomClientWithP2P(ctx context.Context, c net.Conn, nick string, pas
 			<-remoteDone
 			return inErr
 		}
-		// Input reached EOF cleanly: wait for history replay and pending echoes
-		// (up to a bounded grace interval) before closing.
+		timer := time.NewTimer(relayRoomEOFFlushGrace)
 		select {
-		case <-histDoneCh:
+		case <-timer.C:
 		case err := <-remoteDone:
+			timer.Stop()
 			_ = c.Close()
 			return err
 		case <-ctx.Done():
-			_ = c.Close()
-			<-remoteDone
-			return nil
-		}
-
-		echoMu.Lock()
-		remaining := pendingEcho
-		echoMu.Unlock()
-		if remaining > 0 {
-			timer := time.NewTimer(relayRoomEOFEchoGrace)
-			defer timer.Stop()
-			for remaining > 0 {
-				select {
-				case <-echoZeroCh:
-					echoMu.Lock()
-					remaining = pendingEcho
-					echoMu.Unlock()
-				case err := <-remoteDone:
-					_ = c.Close()
-					return err
-				case <-ctx.Done():
-					_ = c.Close()
-					<-remoteDone
-					return nil
-				case <-timer.C:
-					remaining = 0
-				}
-			}
+			timer.Stop()
 		}
 		_ = c.Close()
 		<-remoteDone
@@ -962,65 +891,6 @@ func encodeRelayFrame(frameType byte, payload []byte) []byte {
 	return frame
 }
 
-func encodeRelayChatFrame(frameType byte, ts int64, nick, text string) ([]byte, bool) {
-	if len(nick) == 0 || len(nick) > relayRoomMaxWireNick || len(text) == 0 || len(text) > relayRoomMaxMsg {
-		return nil, false
-	}
-	payloadLen := 11 + len(nick) + len(text)
-	if payloadLen > relayRoomMaxPayload {
-		return nil, false
-	}
-	frame := make([]byte, relayRoomFrameHeaderLen+payloadLen)
-	binary.BigEndian.PutUint16(frame[0:2], uint16(payloadLen))
-	frame[2] = frameType
-	var uTS uint64
-	if ts > 0 {
-		uTS = uint64(ts)
-	}
-	binary.BigEndian.PutUint64(frame[3:11], uTS)
-	frame[11] = byte(len(nick))
-	binary.BigEndian.PutUint16(frame[12:14], uint16(len(text)))
-	off := 14
-	off += copy(frame[off:], nick)
-	copy(frame[off:], text)
-	return frame, true
-}
-
-func decodeRelayChatPayload(p []byte) (ts int64, nick string, text string, ok bool) {
-	if len(p) < 11 {
-		return 0, "", "", false
-	}
-	rawTS := binary.BigEndian.Uint64(p[0:8])
-	nickLen := int(p[8])
-	textLen := int(binary.BigEndian.Uint16(p[9:11]))
-	if nickLen == 0 || nickLen > relayRoomMaxWireNick || textLen == 0 || textLen > relayRoomMaxMsg {
-		return 0, "", "", false
-	}
-	if 11+nickLen+textLen != len(p) {
-		return 0, "", "", false
-	}
-	if rawTS <= relayRoomMaxUnixSec {
-		ts = int64(rawTS)
-	}
-	nick = string(p[11 : 11+nickLen])
-	text = string(p[11+nickLen : 11+nickLen+textLen])
-	return ts, nick, text, true
-}
-
-func writeRelayChatToOut(out io.Writer, payload []byte) (string, error) {
-	ts, rawNick, rawText, ok := decodeRelayChatPayload(payload)
-	if !ok {
-		return "", errors.New("malformed chat frame")
-	}
-	cleanNick := relayRoomSanitizeText(rawNick)
-	cleanText := relayRoomSanitizeText(rawText)
-	stamp := time.Unix(ts, 0).UTC().Format("2006-01-02 15:04:05Z")
-	if _, err := fmt.Fprintf(out, "[%s] %s: %s\n", stamp, cleanNick, cleanText); err != nil {
-		return "", err
-	}
-	return rawNick, nil
-}
-
 func readRelayFrame(c net.Conn, hdrDeadline time.Time, bodyTimeout time.Duration) (byte, []byte, error) {
 	if err := c.SetReadDeadline(hdrDeadline); err != nil {
 		return 0, nil, err
@@ -1073,43 +943,4 @@ func relayRoomWriteAll(c net.Conn, data []byte, timeout time.Duration) error {
 
 func writeRelayErrorBestEffort(c net.Conn) {
 	_ = relayRoomWriteAll(c, encodeRelayFrame(relayFrameError, []byte("error")), relayRoomErrFlushTime)
-}
-
-func validRelayRoomNick(b []byte) bool {
-	if len(b) == 0 || len(b) > relayRoomMaxNick {
-		return false
-	}
-	for _, c := range b {
-		if c < 0x21 || c > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
-func relayRoomSanitizeText(s string) string {
-	cleaned := sanitizeText(s)
-	var b strings.Builder
-	b.Grow(len(cleaned))
-	for _, r := range cleaned {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return clipUTF8(b.String(), relayRoomMaxMsg)
-}
-
-func relayRoomSanitizeNickForWire(nick string) string {
-	clean := relayRoomSanitizeText(nick)
-	clean = strings.Map(func(r rune) rune {
-		if r < 0x21 || r > 0x7e {
-			return -1
-		}
-		return r
-	}, clean)
-	if len(clean) > relayRoomMaxNick {
-		clean = clean[:relayRoomMaxNick]
-	}
-	return clean
 }

@@ -1,62 +1,36 @@
-// Copyright (c) Tailscale Inc & contributors
-// SPDX-License-Identifier: BSD-3-Clause
-
 package main
 
 import (
+	"bufio"
 	"context"
-	"crypto/hmac"
+	"crypto/ed25519"
 	cryptorand "crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
-	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
-	"tailscale.com/types/key"
 )
 
 const (
-	chatProtocolVersion       = "v2"
-	inviteProtocolVersion     = 2
-	maxServerNameBytes        = 64
-	minJoinPasswordBytes      = 16
-	minHistoryPassphraseBytes = 12
-	maxPasswordBytes          = 256
-	maxAuthLineBytes          = 512
-	authDeadline              = 5 * time.Second
-	authFailureWindow         = 60 * time.Second
-	maxAuthFailuresPerWindow  = 5
-	maxTrackedAuthPeers       = 1024
+	minJoinPasswordBytes = 16
+	maxPasswordBytes     = 256
+	maxNickBytes         = 20
+	maxChannelBytes      = 32
+	maxTrustedPeers      = 256
 )
 
-// validateServerName checks that name is a non-empty bounded ASCII token
-// containing only [A-Za-z0-9._-].
-func validateServerName(name string) (string, error) {
-	if len(name) == 0 || len(name) > maxServerNameBytes {
-		return "", fmt.Errorf("server name must be 1-%d ASCII characters", maxServerNameBytes)
-	}
-	for i := range len(name) {
-		c := name[i]
-		ok := (c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			c == '.' || c == '_' || c == '-'
-		if !ok {
-			return "", errors.New("server name may only contain ASCII letters, digits, '.', '_', and '-'")
-		}
-	}
-	return name, nil
+func zeroBytes(b []byte) {
+	clear(b)
 }
 
-// validateSecretBytes validates password/passphrase bounds and disallows NUL, CR, LF.
 func validateSecretBytes(secret []byte, label string, minLen int) error {
 	if len(secret) < minLen {
 		return fmt.Errorf("%s must be at least %d bytes", label, minLen)
@@ -72,15 +46,60 @@ func validateSecretBytes(secret []byte, label string, minLen int) error {
 	return nil
 }
 
-func zeroBytes(b []byte) {
-	clear(b)
+func validNick(b []byte) bool {
+	if len(b) == 0 || len(b) > maxNickBytes {
+		return false
+	}
+	if b[0] == '#' || b[0] == '@' || b[0] == '*' {
+		return false
+	}
+	for _, c := range b {
+		if c < 0x21 || c > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
-// constantTimeSecretEqual compares two secrets without leaking their lengths.
-func constantTimeSecretEqual(a, b []byte) bool {
-	ha := sha256.Sum256(a)
-	hb := sha256.Sum256(b)
-	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+func validChannelName(s string) bool {
+	if len(s) < 2 || len(s) > maxChannelBytes || s[0] != '#' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func clipUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func sanitizeDisplayText(s string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	for _, r := range s {
+		if r == utf8.RuneError || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func openPrivateNoFollow(path string, access int) (*os.File, error) {
@@ -95,14 +114,12 @@ func openPrivateNoFollow(path string, access int) (*os.File, error) {
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0077 != 0 || st.Uid != uint32(os.Geteuid()) {
 		unix.Close(fd)
-		return nil, errors.New("expected private regular file owned by current user")
+		return nil, errors.New("expected private regular file owned by current user (mode 0600 or 0400)")
 	}
 	return os.NewFile(uintptr(fd), path), nil
 }
 
-// readProtectedSecretFile reads a secret from a regular, non-symlink file with
-// owner-only permissions (mode & 0077 == 0), stripping a single trailing CRLF/LF.
-func readProtectedSecretFile(path string, maxBytes int) ([]byte, error) {
+func readProtectedRawFile(path string, maxBytes int) ([]byte, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("secret file path is empty")
 	}
@@ -117,7 +134,7 @@ func readProtectedSecretFile(path string, maxBytes int) ([]byte, error) {
 		return nil, fmt.Errorf("secret file %q must be a regular file", path)
 	}
 	if linfo.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("secret file %q has insecure permissions %04o (require owner-only, e.g. 0600)", path, linfo.Mode().Perm())
+		return nil, fmt.Errorf("secret file %q has insecure permissions %04o (require 0600 or 0400)", path, linfo.Mode().Perm())
 	}
 
 	f, err := openPrivateNoFollow(path, unix.O_RDONLY)
@@ -130,16 +147,23 @@ func readProtectedSecretFile(path string, maxBytes int) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fstat secret file %q: %w", path, err)
 	}
-	if !os.SameFile(linfo, finfo) {
-		return nil, fmt.Errorf("secret file %q changed during open", path)
-	}
-	if !finfo.Mode().IsRegular() || finfo.Mode().Perm()&0o077 != 0 {
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() || finfo.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("secret file %q failed permission verification", path)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+3))
 	if err != nil {
 		return nil, fmt.Errorf("reading secret file %q: %w", path, err)
+	}
+	return raw, nil
+}
+
+// readProtectedSecretFile reads a secret from a regular, non-symlink file with
+// owner-only permissions (mode & 0077 == 0), stripping a single trailing CRLF/LF.
+func readProtectedSecretFile(path string, maxBytes int) ([]byte, error) {
+	raw, err := readProtectedRawFile(path, maxBytes)
+	if err != nil {
+		return nil, err
 	}
 	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
 		raw = raw[:len(raw)-1]
@@ -152,6 +176,132 @@ func readProtectedSecretFile(path string, maxBytes int) ([]byte, error) {
 		return nil, fmt.Errorf("secret file %q exceeds maximum length of %d bytes", path, maxBytes)
 	}
 	return raw, nil
+}
+
+// generateIdentityFile creates a new 0600 Ed25519 identity seed file (fails if exists)
+// and returns the corresponding 32-byte public key.
+func generateIdentityFile(path string) ([32]byte, error) {
+	var pubOut [32]byte
+	if strings.TrimSpace(path) == "" {
+		return pubOut, errors.New("identity output path is empty")
+	}
+	var seed [ed25519.SeedSize]byte
+	if _, err := cryptorand.Read(seed[:]); err != nil {
+		return pubOut, err
+	}
+	defer zeroBytes(seed[:])
+
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	copy(pubOut[:], priv.Public().(ed25519.PublicKey))
+	zeroBytes(priv)
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("creating identity file %q: %w", path, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return [32]byte{}, err
+	}
+	if _, err := f.Write(seed[:]); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return [32]byte{}, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return [32]byte{}, err
+	}
+	if err := f.Close(); err != nil {
+		return [32]byte{}, err
+	}
+	return pubOut, nil
+}
+
+// loadIdentityFile reads a 32-byte Ed25519 seed (raw 32 bytes or 64 hex chars) from a 0600 file.
+// Raw 32-byte seeds are never newline-stripped (preventing 1-in-256 failure when byte 31 is 0x0A).
+func loadIdentityFile(path string) (ed25519.PrivateKey, error) {
+	raw, err := readProtectedRawFile(path, 128)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroBytes(raw)
+
+	var seed [ed25519.SeedSize]byte
+	defer zeroBytes(seed[:])
+	if len(raw) == ed25519.SeedSize {
+		copy(seed[:], raw)
+	} else {
+		trimmed := raw
+		if len(trimmed) > 0 && trimmed[len(trimmed)-1] == '\n' {
+			trimmed = trimmed[:len(trimmed)-1]
+			if len(trimmed) > 0 && trimmed[len(trimmed)-1] == '\r' {
+				trimmed = trimmed[:len(trimmed)-1]
+			}
+		}
+		if len(trimmed) != ed25519.SeedSize*2 {
+			return nil, errors.New("identity file must contain 32 raw bytes or 64 hex chars")
+		}
+		n, err := hex.Decode(seed[:], trimmed)
+		if err != nil || n != ed25519.SeedSize {
+			return nil, errors.New("identity file contains invalid hex seed")
+		}
+	}
+	var zeros [ed25519.SeedSize]byte
+	if subtle.ConstantTimeCompare(seed[:], zeros[:]) == 1 {
+		return nil, errors.New("identity seed must not be all zeros")
+	}
+	return ed25519.NewKeyFromSeed(seed[:]), nil
+}
+
+// loadTrustedPeersFile loads preverified Ed25519 public keys from a 0600 file.
+// Each non-empty, non-'#' line begins with a 64-hex-char Ed25519 public key.
+func loadTrustedPeersFile(path string) ([][32]byte, error) {
+	raw, err := readProtectedSecretFile(path, 65536)
+	if err != nil {
+		return nil, err
+	}
+	var out [][32]byte
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		tok := fields[0]
+		if len(tok) != 64 {
+			return nil, fmt.Errorf("trusted peers line %d: expected 64-char hex Ed25519 public key", lineNo)
+		}
+		var pk [32]byte
+		if n, err := hex.Decode(pk[:], []byte(tok)); err != nil || n != 32 {
+			return nil, fmt.Errorf("trusted peers line %d: invalid hex key", lineNo)
+		}
+		var zero [32]byte
+		if subtle.ConstantTimeCompare(pk[:], zero[:]) == 1 {
+			return nil, fmt.Errorf("trusted peers line %d: zero key forbidden", lineNo)
+		}
+		if len(out) >= maxTrustedPeers {
+			return nil, fmt.Errorf("trusted peers file exceeds limit of %d entries", maxTrustedPeers)
+		}
+		out = append(out, pk)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func isTrustedPeerKey(trusted [][32]byte, idPub [32]byte) bool {
+	matched := 0
+	for i := range trusted {
+		matched |= subtle.ConstantTimeCompare(trusted[i][:], idPub[:])
+	}
+	return matched == 1
 }
 
 func isASCIISpace(b byte) bool {
@@ -287,199 +437,27 @@ func readHiddenTTY(ctx context.Context, prompt string, maxBytes int, isInvite bo
 	return buf, nil
 }
 
-// readHiddenSecret prompts on a TTY without echo. Non-TTY callers must supply a
-// protected secret file instead of passing secrets over stdin/CLI/env.
-func readHiddenSecret(ctx context.Context, prompt string, maxBytes int) ([]byte, error) {
-	return readHiddenTTY(ctx, prompt, maxBytes, false)
-}
-
-// authVerifier stores per-room HMAC-SHA256 commitments to server name and
-// room password so authentication checks are constant-time and never retain
-// the raw password in memory after startup.
-type authVerifier struct {
-	serverName      string
-	nonce           [32]byte
-	expectedNameMAC [sha256.Size]byte
-	expectedPassMAC [sha256.Size]byte
-}
-
-func newAuthVerifier(serverName string, password []byte) (*authVerifier, error) {
-	name, err := validateServerName(serverName)
-	if err != nil {
-		return nil, err
+// promptVisibleNick prompts interactively on a TTY for a user-chosen nickname.
+// Never falls back to OS username lookup.
+func promptVisibleNick() (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return "", errors.New("--nick is required (no OS username fallback)")
 	}
-	if err := validateSecretBytes(password, "room password", minJoinPasswordBytes); err != nil {
-		return nil, err
-	}
-	v := &authVerifier{serverName: name}
-	if _, err := cryptorand.Read(v.nonce[:]); err != nil {
-		return nil, fmt.Errorf("generating auth nonce: %w", err)
-	}
-	v.expectedNameMAC = v.macField("server-name", []byte(name))
-	v.expectedPassMAC = v.macField("room-password", password)
-	return v, nil
-}
-
-func (v *authVerifier) macField(domain string, val []byte) [sha256.Size]byte {
-	m := hmac.New(sha256.New, v.nonce[:])
-	m.Write([]byte(domain))
-	m.Write([]byte{0})
-	m.Write(val)
-	var out [sha256.Size]byte
-	m.Sum(out[:0])
-	return out
-}
-
-// verify compares both server name and password in constant time without
-// short-circuiting so timing does not distinguish which field failed.
-func (v *authVerifier) verify(serverName string, password []byte) bool {
-	if v == nil {
-		return false
-	}
-	gotName := v.macField("server-name", []byte(serverName))
-	gotPass := v.macField("room-password", password)
-	nameOK := subtle.ConstantTimeCompare(gotName[:], v.expectedNameMAC[:])
-	passOK := subtle.ConstantTimeCompare(gotPass[:], v.expectedPassMAC[:])
-	return (nameOK & passOK) == 1
-}
-
-// encodeAuthLine builds the wire protocol v2 authentication frame:
-//
-//	AUTH v2 <server-name> <base64url(password)>\n
-func encodeAuthLine(serverName string, password []byte) (string, error) {
-	name, err := validateServerName(serverName)
-	if err != nil {
-		return "", err
-	}
-	if err := validateSecretBytes(password, "room password", minJoinPasswordBytes); err != nil {
-		return "", err
-	}
-	encoded := base64.RawURLEncoding.EncodeToString(password)
-	line := "AUTH " + chatProtocolVersion + " " + name + " " + encoded + "\n"
-	if len(line) > maxAuthLineBytes {
-		return "", errors.New("authentication frame exceeds maximum length")
-	}
-	return line, nil
-}
-
-// parseAuthLine strictly parses an AUTH v2 line without whitespace mangling.
-func parseAuthLine(line string) (serverName string, password []byte, ok bool) {
-	line = strings.TrimRight(line, "\r\n")
-	if len(line) == 0 || len(line) > maxAuthLineBytes {
-		return "", nil, false
-	}
-	parts := strings.Split(line, " ")
-	if len(parts) != 4 {
-		return "", nil, false
-	}
-	if parts[0] != "AUTH" || parts[1] != chatProtocolVersion {
-		return "", nil, false
-	}
-	name, err := validateServerName(parts[2])
-	if err != nil {
-		return "", nil, false
-	}
-	if len(parts[3]) == 0 || len(parts[3]) > base64.RawURLEncoding.EncodedLen(maxPasswordBytes) {
-		return "", nil, false
-	}
-	pw, err := base64.RawURLEncoding.DecodeString(parts[3])
-	if err != nil {
-		return "", nil, false
-	}
-	if err := validateSecretBytes(pw, "room password", minJoinPasswordBytes); err != nil {
-		zeroBytes(pw)
-		return "", nil, false
-	}
-	return name, pw, true
-}
-
-func encodeAuthOK(serverName string) string {
-	return "AUTHOK " + chatProtocolVersion + " " + serverName + "\n"
-}
-
-func parseAuthOK(line string) (serverName string, ok bool) {
-	line = strings.TrimRight(line, "\r\n")
-	parts := strings.Split(line, " ")
-	if len(parts) != 3 || parts[0] != "AUTHOK" || parts[1] != chatProtocolVersion {
-		return "", false
-	}
-	name, err := validateServerName(parts[2])
-	if err != nil {
-		return "", false
-	}
-	return name, true
-}
-
-// authFailureLimiter bounds repeated failed auth attempts per peer key.
-type authFailureLimiter struct {
-	mu      sync.Mutex
-	global  authFailureEntry
-	entries map[key.NodePublic]authFailureEntry
-}
-
-type authFailureEntry struct {
-	count       int
-	windowStart time.Time
-}
-
-func newAuthFailureLimiter() *authFailureLimiter {
-	return &authFailureLimiter{
-		entries: make(map[key.NodePublic]authFailureEntry),
-	}
-}
-
-func (l *authFailureLimiter) allow(pk key.NodePublic, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if now.Sub(l.global.windowStart) < authFailureWindow && l.global.count >= 64 {
-		return false
-	}
-	e, ok := l.entries[pk]
-	if !ok {
-		return true
-	}
-	if now.Sub(e.windowStart) >= authFailureWindow {
-		delete(l.entries, pk)
-		return true
-	}
-	return e.count < maxAuthFailuresPerWindow
-}
-
-func (l *authFailureLimiter) recordFailure(pk key.NodePublic, now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if now.Sub(l.global.windowStart) >= authFailureWindow {
-		l.global = authFailureEntry{windowStart: now}
-	}
-	l.global.count++
-	if len(l.entries) >= maxTrackedAuthPeers {
-		for k, e := range l.entries {
-			if now.Sub(e.windowStart) >= authFailureWindow {
-				delete(l.entries, k)
-			}
+	br := bufio.NewReader(os.Stdin)
+	for attempt := 1; attempt <= 3; attempt++ {
+		fmt.Fprint(os.Stderr, "Nickname (1-20 printable ASCII chars, no spaces): ")
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
 		}
-		if len(l.entries) >= maxTrackedAuthPeers {
-			var oldest key.NodePublic
-			var oldestTime time.Time
-			for k, e := range l.entries {
-				if oldestTime.IsZero() || e.windowStart.Before(oldestTime) {
-					oldest, oldestTime = k, e.windowStart
-				}
-			}
-			delete(l.entries, oldest)
+		nick := strings.TrimSpace(line)
+		if validNick([]byte(nick)) {
+			return nick, nil
+		}
+		if attempt < 3 {
+			fmt.Fprintf(os.Stderr, "invalid nickname - try again (%d left)\n", 3-attempt)
 		}
 	}
-	e, ok := l.entries[pk]
-	if !ok || now.Sub(e.windowStart) >= authFailureWindow {
-		l.entries[pk] = authFailureEntry{count: 1, windowStart: now}
-		return
-	}
-	e.count++
-	l.entries[pk] = e
-}
-
-func (l *authFailureLimiter) clearPeer(pk key.NodePublic) {
-	l.mu.Lock()
-	delete(l.entries, pk)
-	l.mu.Unlock()
+	return "", errors.New("valid nickname is required")
 }

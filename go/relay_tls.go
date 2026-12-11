@@ -69,3 +69,15 @@ func checkRelayTLS(c *tls.Conn) error {
 	}
 	return nil
 }
+
+func exportRelayP2PKey(c *tls.Conn) ([32]byte, error) {
+	var key [32]byte
+	s := c.ConnectionState()
+	raw, err := s.ExportKeyingMaterial("EXPORTER-tailcat-v4-p2p", nil, 32)
+	if err != nil || len(raw) != 32 {
+		return key, errors.New("failed to export TLS P2P key")
+	}
+	copy(key[:], raw)
+	zeroBytes(raw)
+	return key, nil
+}
