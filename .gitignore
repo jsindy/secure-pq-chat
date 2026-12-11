@@ -1,0 +1,19 @@
+# Built binaries.
+/tailcat
+/tailcat-go
+/derp-fixture
+/c/tailcat-c
+/cmd/tailcat/tailcat
+
+# GoReleaser output.
+/dist
+
+# Nix build output.
+/result
+
+# Go test artifacts.
+*.test
+*.out
+
+# libtailcat build output (see cmd/libtailcat/README.md).
+/build
