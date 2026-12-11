@@ -1,101 +1,167 @@
-# tailcat — Minimal Post-Quantum IRC Chat
+# secure-pq-chat
 
-Tailcat has two chat modes:
+Minimal, auditable **post-quantum peer-to-peer terminal chat** with wire-compatible **Go** and standalone **native C17** implementations. No accounts, no central control plane, and no open firewall ports.
 
-- **Shared relay rooms:** the updated Go and standalone C programs can join the same room using a private `tc3.` invite and a separate join passphrase. No server name or public listening port. See [relay-mode setup](RELAY-V3.md).
-- **Legacy Go rooms:** the original named-room flags and older Go invites still use the original transport described below. A stock upstream Tailcat binary is not a compatible chat client.
+## Highlights
 
-The original Go mode is a minimal IRC-like terminal chat built on Tailscale's userspace WireGuard data plane (`magicsock` + DERP + gVisor `netstack`), with **mandatory post-quantum encryption** and **zero open firewall ports**.
+- **Mandatory Post-Quantum Transport**: Every connection enforces TLS 1.3 with hybrid **X25519MLKEM768** key exchange and pins the host's ephemeral Ed25519 leaf certificate SHA-256 digest inside the invite token. Non-PQ handshakes and certificate mismatches are rejected unconditionally.
+- **Direct P2P with Automatic Relay Fallback**: Bootstraps over HTTPS DERP relays (zero open ports required) and performs dual-stack **IPv4/IPv6 UDP hole punching** via STUN to upgrade to direct peer-to-peer UDP whenever NAT permits, falling back transparently to the encrypted relay otherwise.
+- **End-to-End Encrypted PQ Direct Messages (`/dm`)**: Peers in a room can open private 1-on-1 DM sessions with an independent **X25519 + ML-KEM-768** key exchange, **AES-256-GCM** per-message encryption, and a short authentication string (`XXXX-XXXX`) for out-of-band verification. Even the room host cannot decrypt DM content.
+- **IRC-Style Terminal UI**: Split scrolling message log, `#general` + DM tabs (`Tab`, `Ctrl-N`, `Ctrl-P`), per-user colored nicknames, live `P2P`/`DERP` status indicator, and a fixed bottom input & shortcut bar on TTYs (falls back cleanly to plain text when piped).
+- **Wire-Compatible Go & Native C Editions**: Go and C hosts and clients interoperate seamlessly in the same room using the `tc3.` invite format and binary framing (see [RELAY-V3.md](RELAY-V3.md)).
+- **Privacy-First History**: Clients never write messages to disk. Hosts default to a bounded in-memory replay buffer with 7-day retention (`--retention 7d`) and optionally support encrypted disk archives protected by an independent 256-bit owner key and separate unlock passphrase.
 
-The following files describe and implement original Go mode. The C edition can interoperate with Go in the shared relay mode, not with the legacy WireGuard chat mode.
+## Quick Start
 
-```
-transport.go   Invite encoding ("tc...") + PQ WireGuard / DERP / magicsock NAT traversal
-hub.go         IRC-like line protocol, rate/resource limits, and room hub
-main.go        CLI entrypoint + interactive IRC terminal client
-auth.go        Join credentials and the protected authentication exchange
-history.go     In-memory replay and encrypted host storage
-chat_test.go   Post-quantum enforcement + multi-peer end-to-end tests
-```
+### Build
 
-## Security & Topology
-
-- **No open firewall ports**: Peers bootstrap through a DERP relay (default `https://tailcat.dev/derpmap.json`, or pass `-derp`) and automatically punch holes via STUN/disco (`magicsock`) to upgrade to direct peer-to-peer UDP whenever possible, falling back to end-to-end encrypted DERP relay if NAT traversal is blocked.
-- **No accounts, root access, or control plane**: Single userspace binary; share an ephemeral `tc...` invite out-of-band.
-- **Mandatory Post-Quantum Encryption**: Every peer tunnel uses WireGuard's Noise `IKhfs+psk2` hybrid post-quantum handshake:
-  - **ML-KEM-768** (FIPS 203, via Go stdlib `crypto/mlkem`) + **X25519** ephemeral key exchange for post-quantum forward secrecy.
-  - **256-bit random WireGuard Pre-Shared Key (PSK)** in the invite address, also used to HMAC-SHA256 authenticate pre-WireGuard DERP bootstrap packets so non-invitees cannot register or trigger handshakes (relays observe peer IPs and metadata, never message content).
-  - **ChaCha20-Poly1305** authenticated encryption + **BLAKE2s** hashing.
-  - Classical (non-PQ) handshakes and invites without hybrid mode or a full 256-bit non-zero PSK are rejected unconditionally.
-- **Topology & Trust Notes**:
-  - **1-on-1 chat** (2 people) is direct peer-to-peer between host and joiner.
-  - **Group chat** (3+ people) uses a **host-routed star topology**: every peer has its own PQ-encrypted tunnel to the host, and the host routes channel messages and `/msg` DMs (so the host sees all room traffic, including DMs).
-  - NAT endpoint discovery (`disco` `CallMeMaybe` frames) uses classical X25519 for endpoint IP/port metadata only; all chat traffic rides inside the hybrid PQ WireGuard tunnel.
-  - Keep the invite address secret (it embeds the room's 256-bit PSK). Prefer `-join` (hidden prompt) or `TAILCAT_INVITE` over passing it on the command line so it stays out of shell history and `ps`.
-
-## Quick start (macOS / Linux / Unix)
+**Go edition** (Go 1.24+ / toolchain in `go.mod`):
 
 ```sh
-go build .
+go build -o secure-pq-chat .
 ```
 
-**Host a room** (drops you straight into `#general` — no separate server needed):
+**Native C edition** (OpenSSL 3.5+, libsodium, json-c, libcurl — see [c/README.md](c/README.md)):
 
 ```sh
-./tailcat -server-name my-room -nick alice
+# Linux / pkg-config
+make -C c
+
+# macOS (Homebrew)
+make -C c \
+  OPENSSL_PREFIX="$(brew --prefix openssl@3)" \
+  SODIUM_PREFIX="$(brew --prefix libsodium)" \
+  JSONC_PREFIX="$(brew --prefix json-c)"
 ```
 
-**Join from anywhere on the internet** (without exposing the invite PSK in shell history or `ps`):
+### Host a Room
+
+Either the Go binary or the C binary can host:
 
 ```sh
-./tailcat -join -server-name my-room -nick bob
+./secure-pq-chat host
 # or:
-TAILCAT_INVITE="tc..." ./tailcat -server-name my-room -nick bob
+./c/tailcat-c host
 ```
 
-Both sides also provide the same strong room join passphrase when prompted. Do not put it in shell arguments or in the invite. For unattended runs, use `-password-file` pointing to a regular private file (mode 0600). Old clients that do not authenticate cannot join.
+You will be prompted (hidden input) for a room join password (at least 16 characters). The host prints a private `tc3.` invite token — share the invite and join password out-of-band.
 
-## History and privacy
+### Join a Room
 
-Clients do not write chat messages or history to disk. Terminal scrollback, screen sharing, redirection, or client-side copying can still retain messages. The host can read room traffic and DMs while it is running. Only bounded public-channel messages are replayed to authenticated members of the corresponding channel; DMs are never written to the archive. All clients that know the join credentials can access public history.
+Any Go or C client can join any Go or C host:
 
-By default the host keeps a bounded replay buffer in memory, lost on restart. Persistent history also has bounded retention: compaction keeps recent public messages instead of an indefinite audit log. To retain history, create a distinct 256-bit history owner key in a private directory, separate from the archive:
+```sh
+./secure-pq-chat join --nick alice
+# or:
+./c/tailcat-c join --nick bob
+```
+
+You will be prompted separately (hidden input) for the `tc3.` invite token and the room join password.
+
+## In-Chat Commands & Shortcuts
+
+| Command / Key | Action |
+| --- | --- |
+| `<text>` | Send a message to the active tab (`#general` or active DM, up to 1024 bytes) |
+| `/users` or `/who` | List currently online users in the room |
+| `/dm <nick>` or `/msg <nick>` | Initiate a post-quantum E2EE direct message with `<nick>` |
+| `/accept [nick]` | Accept an incoming PQ E2EE DM request |
+| `/decline [nick]` | Decline an incoming DM request |
+| `/close` | Close the current DM tab |
+| `/general` or `/g` | Switch back to `#general` |
+| `/switch <nick>` | Switch to an open DM tab |
+| `/help` | Display available commands and shortcuts |
+| `Tab` / `Ctrl-N` / `Ctrl-P` | Cycle through open tabs (`#general` and DMs) |
+| `Ctrl-C` | Disconnect and exit |
+
+## CLI Options
+
+### `host`
+
+```text
+--retention <dur>               History retention window (default: 7d; e.g. 24h, 30m, 0 to disable)
+--password-file <path>          Private (0600) file containing the room join password
+--history-file <path>           Enable persistent encrypted host archive
+--history-key-file <path>       256-bit history owner key (must be in a separate directory)
+--history-passphrase-file <path> Private (0600) file for the separate history unlock passphrase
+--region <id>                   Relay region ID from the trusted relay map (default: 301)
+--relay-map <url>               Custom HTTPS relay map URL
+--relay-ca-file <path>          Optional CA PEM bundle for a private relay/map
+```
+
+### `join`
+
+```text
+--nick <name>                   Display nickname (default: current OS user)
+--invite-file <path>            Private (0600) file containing the tc3. invite token
+--password-file <path>          Private (0600) file containing the room join password
+--relay-map <url>               Custom HTTPS relay map URL (must match host)
+--relay-ca-file <path>          Optional CA PEM bundle for a private relay/map
+```
+
+### Persistent Encrypted Host History (Optional)
+
+Generate a 256-bit history key in a separate private directory from the archive:
 
 ```sh
 umask 077
 mkdir -p keys logs
-./tailcat -gen-history-key keys/history.key
-./tailcat -server-name my-room -nick alice \
-  -history-file logs/room.enc -history-key-file keys/history.key
+./secure-pq-chat -gen-history-key keys/history.key
+# or: ./c/tailcat-c keygen keys/history.key
+
+./secure-pq-chat host \
+  --retention 7d \
+  --history-file logs/room.enc \
+  --history-key-file keys/history.key
 ```
 
-The host will ask separately for the room join password and the independent history unlock passphrase. Both the history key file and the separate unlock passphrase are needed after a restart; the join password unlocks neither the key nor the disk archive. Keep the key and passphrase separate from archive backups. If either is lost, Tailcat cannot recover the archived history. An unlocked or compromised host can read history. These local files use symmetric 256-bit authenticated encryption; this is separate from the hybrid post-quantum transport. Do not run multiple host processes against the same archive. Copying back an older, valid archive is not detectable without a trusted external record of its latest version.
+The host prompts separately for the room join password and the history unlock passphrase (which must differ from the join password). Only `#general` messages are archived; DMs are never stored on disk.
 
-## IRC commands
+## Security & Trust Model
 
-- `<text>` — send a message to the current channel (up to 1024 bytes)
-- `/nick <name>` — change nickname
-- `/join <#channel>` — join or switch to a channel (creates it if new)
-- `/part [#channel]` — leave a channel
-- `/channels` — list active channels
-- `/names` — list users and their 64-bit WireGuard key fingerprints
-- `/msg <nick> <text>` — direct message a user (routed via host)
-- `/me <action>` — send an action
-- `/topic [text]` — view or set channel topic (up to 256 bytes)
-- `/peers` — show handshaked peers, PQ cipher, and live path (direct UDP P2P vs DERP relay)
-- `/invite` — re-print the room invite address (host only)
-- `/kick <nick>` / `/ban <nick>` — disconnect a user or block their current session key (host only; to permanently revoke access for someone who holds the shared invite, restart the room for a new invite)
-- `/help` — show commands
-- `/quit` — disconnect and exit
+- **Secrets off the command line**: Invites and passwords are never accepted as literal CLI flags (preventing leakage via shell history or `ps`). Use interactive hidden prompts or `0600` credential files.
+- **Ephemeral host identity**: Each host run generates a fresh in-memory Ed25519 certificate and admission secret. Restarting the host invalidates all prior invites.
+- **Host vs. relay visibility**:
+  - Relays observe connection metadata (such as peer IP addresses and timing) and never see plaintext messages or room credentials.
+  - The room host routes `#general` traffic (and can read `#general` while running), but cannot read `/dm` messages protected by peer-to-peer X25519 + ML-KEM-768 + AES-256-GCM encryption.
+- **Memory & input hygiene**: Sensitive buffers are zeroized (`zeroBytes` / `OPENSSL_cleanse`), C builds disable core dumps (`RLIMIT_CORE=0`) and strip `SSLKEYLOGFILE`, and untrusted peer input is sanitized against terminal escape/control sequence injection.
+- **Detailed wire specification**: See [RELAY-V3.md](RELAY-V3.md).
 
-## Flags
+## Testing & Verification
 
+```sh
+# Go unit & race tests
+go vet ./...
+go test -race ./...
+
+# Native C unit & TLS/history tests
+make -C c OPENSSL_PREFIX="$(brew --prefix openssl@3)" SODIUM_PREFIX="$(brew --prefix libsodium)" JSONC_PREFIX="$(brew --prefix json-c)"
+python3 c/test.py ./c/tailcat-c "$(brew --prefix openssl@3)/bin/openssl"
+
+# Cross-implementation C <-> Go relay interoperability tests
+go build -o /tmp/v3-go .
+go build -o /tmp/v3-fixture ./tests/derpfixture
+python3 tests/relay_matrix.py /tmp/v3-fixture ./c/tailcat-c /tmp/v3-go
+python3 tests/relay_matrix.py /tmp/v3-fixture /tmp/v3-go ./c/tailcat-c
+rm -f /tmp/v3-go /tmp/v3-fixture
 ```
--nick string   chat nickname (default: current OS user)
--join          join a room by reading the invite from a hidden prompt (or stdin)
--derp string   custom HTTPS DERP map URL (default: https://tailcat.dev/derpmap.json)
--server-name   host-defined room name (required on both ends)
--password-file optional private file for the room join password
--history-file, -history-key-file, -history-passphrase-file  host only
--v             enable verbose network debug logging
+
+*(Omit the `*_PREFIX` overrides on Linux or systems where `pkg-config` locates OpenSSL 3.5+, libsodium, and json-c automatically.)*
+
+## Repository Layout
+
+```text
+relay_*.go        Go v3 relay transport, TLS 1.3 X25519MLKEM768, UDP P2P hole punching, room hub
+dm_crypto.go      Go PQ E2EE DM protocol (X25519 + ML-KEM-768 + AES-256-GCM + SAS)
+tui.go            Go IRC-style split terminal UI with #general/DM tabs
+auth.go           Join credentials, hidden prompts, and protected secret file loading
+history.go        Bounded in-memory replay and encrypted host archive with retention pruning
+main.go           CLI entrypoint (plus legacy Go WireGuard room mode in transport.go / hub.go)
+c/                Standalone native C17 implementation with full wire parity
+tests/            Loopback DERP fixture and C <-> Go interoperability test matrix
+RELAY-V3.md       v3 private invite and relay wire protocol documentation
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE). Portions derived from `tailscale/tailcat` remain subject to their original BSD 3-Clause License; see [NOTICE](NOTICE).
