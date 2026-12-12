@@ -141,5 +141,5 @@ Every frame has a 3-byte header: `payload_len (uint16 BE, 0..2048) || type (1B) 
   - `0x05` `INNER_DM_ACCEPT`: empty
   - `0x06` `INNER_DM_DECLINE`: empty
   - `0x07` `INNER_DM_TEXT`: `text (1..1024B)`
-  - `0x08` `INNER_DM_CLOSE`: empty
+  - `0x08` `INNER_DM_CLOSE`: empty (both initiator and recipient close the DM tab and zeroize in-memory DM message & input history)
 - **Channel (`CHAN_MSG`)**: `nick_len (1B) || nick (1..20B) || text (1..1024B)`

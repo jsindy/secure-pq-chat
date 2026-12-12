@@ -78,7 +78,7 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 | `/dm <nick>` | Send an encrypted DM consent request to a verified peer |
 | `/accept [nick]` | Consent to an incoming DM request from a verified peer |
 | `/decline [nick]` | Decline an incoming DM request |
-| `/close` | Close the current DM tab (or part the current channel tab) |
+| `/close` | Close the current DM tab and wipe its in-memory history on both peers (or part the current channel tab) |
 | `/switch <#chan\|nick>` | Switch to an open tab (`/general` or `/g` jumps to `#general`) |
 | `Tab` / `Ctrl-N` / `Ctrl-P` | Cycle open tabs |
 | `Ctrl-C` | Disconnect and exit |

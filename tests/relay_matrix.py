@@ -196,6 +196,14 @@ with tempfile.TemporaryDirectory(prefix="tc4-interop.") as td:
             assert b"PRE_CONSENT_DM_MUST_BLOCK" not in b_dm
             assert b"[DM @alice] alice: E2EE_CONSENTED_DM_V4" in b_dm, b_dm
 
+            # Initiating /close on a DM wipes in-memory DM history on BOTH initiator and remote peer.
+            alice.stdin.write(b"/close\n")
+            alice.stdin.flush()
+            a_closed = read_until(alice, b"closed DM with bob (history wiped)", bufs)
+            b_closed = read_until(bob, b"alice closed the DM (history wiped)", bufs)
+            assert b"closed DM with bob (history wiped)" in a_closed, a_closed
+            assert b"alice closed the DM (history wiped)" in b_closed, b_closed
+
             alice.stdin.close()
             bob.stdin.close()
             alice.wait(timeout=10)

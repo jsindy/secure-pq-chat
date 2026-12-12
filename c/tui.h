@@ -116,6 +116,8 @@ typedef struct {
     size_t cursor;
     size_t view_start;
     char hist[TC_HIST_MAX][TC_MSG_MAX + 1u];
+    int hist_is_dm[TC_HIST_MAX];
+    uint8_t hist_peer_id[TC_HIST_MAX][TC_PEER_ID_LEN];
     size_t hist_head;
     size_t hist_count;
     int hist_pos;

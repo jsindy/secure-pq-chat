@@ -590,6 +590,7 @@ static void tui_full_redraw(tc_client_ui *t) {
     tui_append_hint_bar(t, buf, cap, &len);
     tui_append_input_bar(t, buf, cap, &len);
     tui_write_all(buf, len);
+    OPENSSL_cleanse(buf, cap);
     free(buf);
 }
 
@@ -612,10 +613,68 @@ static void tui_cycle_tab(tc_client_ui *t, int dir) {
     }
 }
 
+static void wipe_tab(tc_client_ui *ui, size_t idx) {
+    if (!ui || idx >= TC_MAX_TABS) return;
+    tc_sender_chain_clear(&ui->tabs[idx].my_chain);
+    OPENSSL_cleanse(&ui->tabs[idx], sizeof(ui->tabs[idx]));
+}
+
+static void wipe_dm_input_history(tc_client_ui *ui, const uint8_t peer_id[TC_PEER_ID_LEN], int on_tab) {
+    if (!ui || !peer_id) return;
+    if (ui->hist_count > 0) {
+        size_t oldest = (ui->hist_head + TC_HIST_MAX - ui->hist_count) % TC_HIST_MAX;
+        size_t kept = 0;
+        for (size_t i = 0; i < ui->hist_count; i++) {
+            size_t src = (oldest + i) % TC_HIST_MAX;
+            if (ui->hist_is_dm[src] && memcmp(ui->hist_peer_id[src], peer_id, TC_PEER_ID_LEN) == 0) {
+                OPENSSL_cleanse(ui->hist[src], sizeof(ui->hist[src]));
+                ui->hist_is_dm[src] = 0;
+                OPENSSL_cleanse(ui->hist_peer_id[src], sizeof(ui->hist_peer_id[src]));
+                continue;
+            }
+            size_t dst = (oldest + kept) % TC_HIST_MAX;
+            if (dst != src) {
+                OPENSSL_cleanse(ui->hist[dst], sizeof(ui->hist[dst]));
+                memcpy(ui->hist[dst], ui->hist[src], sizeof(ui->hist[dst]));
+                ui->hist_is_dm[dst] = ui->hist_is_dm[src];
+                memcpy(ui->hist_peer_id[dst], ui->hist_peer_id[src], TC_PEER_ID_LEN);
+                OPENSSL_cleanse(ui->hist[src], sizeof(ui->hist[src]));
+                ui->hist_is_dm[src] = 0;
+                OPENSSL_cleanse(ui->hist_peer_id[src], sizeof(ui->hist_peer_id[src]));
+            }
+            kept++;
+        }
+        ui->hist_count = kept;
+        ui->hist_head = (oldest + kept) % TC_HIST_MAX;
+    }
+    if (on_tab) {
+        OPENSSL_cleanse(ui->input, sizeof(ui->input));
+        ui->inlen = 0;
+        ui->cursor = 0;
+        ui->view_start = 0;
+        ui->hist_pos = -1;
+        OPENSSL_cleanse(ui->hist_draft, sizeof(ui->hist_draft));
+        ui->hist_draft_len = 0;
+    } else if (ui->hist_pos != -1) {
+        ui->hist_pos = -1;
+        OPENSSL_cleanse(ui->input, sizeof(ui->input));
+        size_t dlen = ui->hist_draft_len;
+        if (dlen > TC_MSG_MAX) dlen = TC_MSG_MAX;
+        if (dlen > 0) memcpy(ui->input, ui->hist_draft, dlen);
+        ui->inlen = dlen;
+        ui->input[ui->inlen] = '\0';
+        ui->cursor = ui->inlen;
+        ui->view_start = 0;
+        OPENSSL_cleanse(ui->hist_draft, sizeof(ui->hist_draft));
+        ui->hist_draft_len = 0;
+    }
+}
+
 static void append_tab_msg(tc_client_ui *t, size_t tab_idx, int64_t stamp, const char *sn, const char *st) {
     if (tab_idx >= TC_MAX_TABS || !t->tabs[tab_idx].used) return;
     tc_tui_tab *tab = &t->tabs[tab_idx];
     tc_tui_line *ln = &tab->lines[tab->head];
+    OPENSSL_cleanse(ln, sizeof(*ln));
     ln->stamp = stamp;
     (void)snprintf(ln->nick, sizeof(ln->nick), "%s", sn);
     (void)snprintf(ln->text, sizeof(ln->text), "%s", st);
@@ -739,13 +798,18 @@ void tc_ui_cleanup(tc_client_ui *ui) {
         tc_pair_session_clear(&ui->peers[i].pair);
         for (size_t j = 0; j < TC_MAX_TABS; j++) tc_sender_chain_clear(&ui->peers[i].chan_keys[j].sc);
     }
-    for (size_t i = 0; i < TC_MAX_TABS; i++) tc_sender_chain_clear(&ui->tabs[i].my_chain);
+    for (size_t i = 0; i < TC_MAX_TABS; i++) wipe_tab(ui, i);
     OPENSSL_cleanse(ui->input, sizeof(ui->input));
     ui->inlen = 0;
     ui->cursor = 0;
     OPENSSL_cleanse(ui->hist_draft, sizeof(ui->hist_draft));
     ui->hist_draft_len = 0;
     OPENSSL_cleanse(ui->hist, sizeof(ui->hist));
+    OPENSSL_cleanse(ui->hist_is_dm, sizeof(ui->hist_is_dm));
+    OPENSSL_cleanse(ui->hist_peer_id, sizeof(ui->hist_peer_id));
+    ui->hist_head = 0;
+    ui->hist_count = 0;
+    ui->hist_pos = -1;
     if (!ui->active) return;
     ui->active = 0;
     char buf[128];
@@ -958,8 +1022,7 @@ static void part_channel(tc_client_ui *ui, const char *name) {
     char cname[TC_CHAN_NAME_MAX + 8u];
     memcpy(cid, ui->tabs[idx].chan_id, TC_CHAN_ID_LEN);
     (void)snprintf(cname, sizeof(cname), "%s", ui->tabs[idx].name);
-    tc_sender_chain_clear(&ui->tabs[idx].my_chain);
-    memset(&ui->tabs[idx], 0, sizeof(ui->tabs[idx]));
+    wipe_tab(ui, (size_t)idx);
     for (size_t i = 0; i < TC_MAX_PEERS; i++) {
         if (!ui->peers[i].used) continue;
         peer_remove_channel(&ui->peers[i], cid);
@@ -1261,15 +1324,26 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
                     tui_notify_incoming(ui);
                 }
             }
+            OPENSSL_cleanse(clean, sizeof(clean));
         }
     } else if (kind == TC_INNER_DM_CLOSE) {
         if (tc_pair_can_dm(&p->pair)) {
+            int had_dm = (p->dm_state != TC_DM_NONE);
             p->dm_state = TC_DM_NONE;
             const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
             int idx = find_dm_tab_by_peer(ui, p->id);
-            (void)snprintf(msg, sizeof(msg), "%s closed the DM", lbl);
-            if (idx >= 0) tc_ui_print_sys_tab(ui, (size_t)idx, msg);
-            if (ui->active) tui_redraw_bars(ui);
+            int was_cur = (idx >= 0 && ui->cur_tab == (size_t)idx);
+            if (idx >= 0) {
+                had_dm = 1;
+                wipe_tab(ui, (size_t)idx);
+            }
+            wipe_dm_input_history(ui, p->id, was_cur);
+            if (was_cur) tui_switch_tab(ui, 0);
+            else if (ui->active) tui_redraw_bars(ui);
+            if (had_dm) {
+                (void)snprintf(msg, sizeof(msg), "%s closed the DM (history wiped)", lbl);
+                tc_ui_print_sys_tab(ui, 0, msg);
+            }
         }
     }
 
@@ -1583,8 +1657,10 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
             int idx = find_dm_tab_by_peer(ui, p->id);
             if (idx >= 0) {
-                memset(&ui->tabs[idx], 0, sizeof(ui->tabs[idx]));
-                if (ui->cur_tab == (size_t)idx) tui_switch_tab(ui, 0);
+                int was_cur = (ui->cur_tab == (size_t)idx);
+                wipe_tab(ui, (size_t)idx);
+                wipe_dm_input_history(ui, p->id, was_cur);
+                if (was_cur) tui_switch_tab(ui, 0);
                 else if (ui->active) tui_redraw_bars(ui);
             }
             (void)snprintf(msg, sizeof(msg), "declined DM request from %s", lbl);
@@ -1593,24 +1669,24 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
         }
         if (cmd_len == 6 && strncmp(buf, "/close", 6) == 0) {
             if (ui->cur_tab == 0) { tc_ui_print_sys(ui, "cannot close #general (use Ctrl-C to exit)"); return; }
-            if (ui->disconnected) {
-        tc_ui_print_sys(ui, "offline — waiting to reconnect (Ctrl-C to quit)");
-        return;
-    }
-
-    tc_tui_tab *tab = &ui->tabs[ui->cur_tab];
+            tc_tui_tab *tab = &ui->tabs[ui->cur_tab];
             if (!tab->is_dm) { part_channel(ui, tab->name); return; }
+            uint8_t peer_id[TC_PEER_ID_LEN];
+            memcpy(peer_id, tab->peer_id, TC_PEER_ID_LEN);
             char name[TC_CHAN_NAME_MAX + 8u];
             (void)snprintf(name, sizeof(name), "%s", tab->name);
-            tc_room_peer *p = find_peer_by_id(ui, tab->peer_id);
-            if (p && tc_pair_can_dm(&p->pair) && p->dm_state != TC_DM_NONE) {
-                p->dm_state = TC_DM_NONE;
-                uint8_t inner[1] = { TC_INNER_DM_CLOSE };
-                send_pair_inner(ui, p, inner, 1u);
+            if (!ui->disconnected) {
+                tc_room_peer *p = find_peer_by_id(ui, peer_id);
+                if (p && tc_pair_can_dm(&p->pair) && p->dm_state != TC_DM_NONE) {
+                    p->dm_state = TC_DM_NONE;
+                    uint8_t inner[1] = { TC_INNER_DM_CLOSE };
+                    send_pair_inner(ui, p, inner, 1u);
+                }
             }
-            memset(tab, 0, sizeof(*tab));
+            wipe_tab(ui, ui->cur_tab);
+            wipe_dm_input_history(ui, peer_id, 1);
             tui_switch_tab(ui, 0);
-            (void)snprintf(msg, sizeof(msg), "closed DM with %s", name);
+            (void)snprintf(msg, sizeof(msg), "closed DM with %s (history wiped)", name);
             tc_ui_print_sys_tab(ui, 0, msg);
             return;
         }
@@ -1723,6 +1799,8 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
     send_pair_inner(ui, p, inner, 1u + clen);
     OPENSSL_cleanse(inner, 1u + clen);
     append_tab_msg(ui, ui->cur_tab, (int64_t)time(NULL), ui->nick, clean);
+    OPENSSL_cleanse(clean, sizeof(clean));
+    OPENSSL_cleanse(buf, sizeof(buf));
 }
 
 static void tui_delete_range(tc_client_ui *ui, size_t start, size_t end) {
@@ -1752,13 +1830,22 @@ static int tui_insert_byte(tc_client_ui *ui, uint8_t b) {
 static void tui_push_history(tc_client_ui *ui, const char *line, size_t len) {
     if (len == 0) return;
     if (len > TC_MSG_MAX) len = TC_MSG_MAX;
+    int is_dm = (ui->tabs[ui->cur_tab].used && ui->tabs[ui->cur_tab].is_dm) ? 1 : 0;
+    uint8_t peer_id[TC_PEER_ID_LEN] = {0};
+    if (is_dm) memcpy(peer_id, ui->tabs[ui->cur_tab].peer_id, TC_PEER_ID_LEN);
     if (ui->hist_count > 0) {
         size_t last = (ui->hist_head + TC_HIST_MAX - 1u) % TC_HIST_MAX;
-        if (strlen(ui->hist[last]) == len && memcmp(ui->hist[last], line, len) == 0) return;
+        if (strlen(ui->hist[last]) == len && memcmp(ui->hist[last], line, len) == 0 &&
+            ui->hist_is_dm[last] == is_dm &&
+            (!is_dm || memcmp(ui->hist_peer_id[last], peer_id, TC_PEER_ID_LEN) == 0)) {
+            return;
+        }
     }
     OPENSSL_cleanse(ui->hist[ui->hist_head], sizeof(ui->hist[ui->hist_head]));
     memcpy(ui->hist[ui->hist_head], line, len);
     ui->hist[ui->hist_head][len] = '\0';
+    ui->hist_is_dm[ui->hist_head] = is_dm;
+    memcpy(ui->hist_peer_id[ui->hist_head], peer_id, TC_PEER_ID_LEN);
     ui->hist_head = (ui->hist_head + 1u) % TC_HIST_MAX;
     if (ui->hist_count < TC_HIST_MAX) ui->hist_count++;
 }

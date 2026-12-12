@@ -359,3 +359,219 @@ func TestTUIRoomMemberTrustDMGateAndInvite(t *testing.T) {
 		t.Fatalf("expected DM offer after /verify upgrade, got: %s", outB.String())
 	}
 }
+
+func TestTUIDMCloseWipesHistory(t *testing.T) {
+	idA, err := newLocalIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idA.Clear()
+	idB, err := newLocalIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idB.Clear()
+
+	peerA := [e2eePeerIDLen]byte{0x99, 0xcc, 1, 2, 3, 4, 5, 6}
+	peerB := [e2eePeerIDLen]byte{0x11, 0xdd, 1, 2, 3, 4, 5, 6}
+	var outA, outB bytes.Buffer
+	var sentA, sentB []outFrame
+
+	uiA := newClientUI(nil, &outA, "alice", peerA, idA, [][32]byte{idB.idPub}, nil, nil, func(ft byte, body []byte) error {
+		sentA = append(sentA, outFrame{ft: ft, body: append([]byte(nil), body...)})
+		return nil
+	})
+	defer uiA.Close()
+	uiB := newClientUI(nil, &outB, "bob", peerB, idB, [][32]byte{idA.idPub}, nil, nil, func(ft byte, body []byte) error {
+		sentB = append(sentB, outFrame{ft: ft, body: append([]byte(nil), body...)})
+		return nil
+	})
+	defer uiB.Close()
+
+	pump := func() {
+		for round := 0; round < 6; round++ {
+			aBatch := sentA
+			sentA = nil
+			for _, f := range aBatch {
+				if f.ft == relayFramePairHS {
+					fwd := append([]byte(nil), f.body...)
+					copy(fwd[:e2eePeerIDLen], peerA[:])
+					uiB.HandlePairHS(fwd)
+				} else if f.ft == relayFramePairMsg {
+					fwd := append([]byte(nil), f.body...)
+					copy(fwd[:e2eePeerIDLen], peerA[:])
+					uiB.HandlePairMsg(fwd)
+				}
+			}
+			bBatch := sentB
+			sentB = nil
+			for _, f := range bBatch {
+				if f.ft == relayFramePairHS {
+					fwd := append([]byte(nil), f.body...)
+					copy(fwd[:e2eePeerIDLen], peerB[:])
+					uiA.HandlePairHS(fwd)
+				} else if f.ft == relayFramePairMsg {
+					fwd := append([]byte(nil), f.body...)
+					copy(fwd[:e2eePeerIDLen], peerB[:])
+					uiA.HandlePairMsg(fwd)
+				}
+			}
+		}
+	}
+
+	uiA.HandlePeerJoin(append(append([]byte(nil), peerB[:]...), idB.EncodePrekeyBundle()...))
+	uiB.HandlePeerJoin(append(append([]byte(nil), peerA[:]...), idA.EncodePrekeyBundle()...))
+	pump()
+
+	// Record a #general input-history entry on both peers before opening DM.
+	uiA.pushHistoryLocked([]byte("general_keep_alice"))
+	uiB.pushHistoryLocked([]byte("general_keep_bob"))
+
+	if err := uiA.SubmitLine([]byte("/dm bob")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+	if err := uiB.SubmitLine([]byte("/accept alice")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+
+	// Exchange secret DM messages and record DM entries in Up/Down input history.
+	uiA.pushHistoryLocked([]byte("TOP_SECRET_ALICE_INPUT"))
+	if err := uiA.SubmitLine([]byte("TOP_SECRET_ALICE_MSG")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+	uiB.pushHistoryLocked([]byte("TOP_SECRET_BOB_INPUT"))
+	if err := uiB.SubmitLine([]byte("TOP_SECRET_BOB_MSG")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+
+	aIdx := uiA.findDMTabByPeerLocked(peerB)
+	bIdx := uiB.findDMTabByPeerLocked(peerA)
+	if aIdx <= 0 || bIdx <= 0 {
+		t.Fatalf("expected open DM tabs, got aIdx=%d bIdx=%d", aIdx, bIdx)
+	}
+	if uiA.curTab != aIdx || uiB.curTab != bIdx {
+		t.Fatalf("expected active DM tabs, got curA=%d curB=%d", uiA.curTab, uiB.curTab)
+	}
+
+	// Capture backing slices of all stored DM lines to verify deterministic in-place zeroization.
+	var aLineBufs, bLineBufs [][]byte
+	for i := 0; i < uiA.tabs[aIdx].count; i++ {
+		aLineBufs = append(aLineBufs, uiA.tabs[aIdx].lines[i].nick, uiA.tabs[aIdx].lines[i].text)
+	}
+	for i := 0; i < uiB.tabs[bIdx].count; i++ {
+		bLineBufs = append(bLineBufs, uiB.tabs[bIdx].lines[i].nick, uiB.tabs[bIdx].lines[i].text)
+	}
+	if len(aLineBufs) == 0 || len(bLineBufs) == 0 {
+		t.Fatal("expected non-empty DM tab line history before close")
+	}
+
+	// Bob has an unsent secret draft in the DM tab input buffer.
+	uiB.setInputLocked([]byte("UNSENT_BOB_DM_DRAFT"))
+
+	// Alice initiates /close on the DM tab (also pushing /close into history like TTY mode).
+	outA.Reset()
+	outB.Reset()
+	uiA.pushHistoryLocked([]byte("/close"))
+	if err := uiA.SubmitLine([]byte("/close")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+
+	// Verify both DM tabs are closed, switched to #general, and reported as wiped.
+	if uiA.curTab != 0 || uiA.tabs[aIdx].used || uiA.tabs[aIdx].count != 0 {
+		t.Fatalf("alice DM tab not closed/wiped: curTab=%d used=%v count=%d", uiA.curTab, uiA.tabs[aIdx].used, uiA.tabs[aIdx].count)
+	}
+	if uiB.curTab != 0 || uiB.tabs[bIdx].used || uiB.tabs[bIdx].count != 0 {
+		t.Fatalf("bob DM tab not closed/wiped: curTab=%d used=%v count=%d", uiB.curTab, uiB.tabs[bIdx].used, uiB.tabs[bIdx].count)
+	}
+	if !strings.Contains(outA.String(), "closed DM with bob (history wiped)") {
+		t.Fatalf("unexpected alice close output: %s", outA.String())
+	}
+	if !strings.Contains(outB.String(), "alice closed the DM (history wiped)") {
+		t.Fatalf("unexpected bob close output: %s", outB.String())
+	}
+
+	// Verify every byte of every captured DM line backing buffer was overwritten with 0x00.
+	assertAllZero := func(who string, bufs [][]byte) {
+		t.Helper()
+		for _, b := range bufs {
+			for _, c := range b {
+				if c != 0 {
+					t.Fatalf("%s DM line buffer not zeroed: %q", who, string(b))
+				}
+			}
+		}
+	}
+	assertAllZero("alice", aLineBufs)
+	assertAllZero("bob", bLineBufs)
+
+	// Verify Bob's unsent DM draft was wiped.
+	if len(uiB.input) != 0 {
+		t.Fatalf("expected bob DM draft wiped, got %q", string(uiB.input))
+	}
+
+	// Verify DM input history was removed & compacted while #general history survived.
+	if uiA.histCount != 1 || !uiA.historyNavLocked(-1) || string(uiA.input) != "general_keep_alice" {
+		t.Fatalf("alice history after DM close: count=%d input=%q", uiA.histCount, string(uiA.input))
+	}
+	if uiB.histCount != 1 || !uiB.historyNavLocked(-1) || string(uiB.input) != "general_keep_bob" {
+		t.Fatalf("bob history after DM close: count=%d input=%q", uiB.histCount, string(uiB.input))
+	}
+	for i := range uiA.hist {
+		if bytes.Contains(uiA.hist[i], []byte("TOP_SECRET")) {
+			t.Fatalf("alice hist slot %d leaked DM secret", i)
+		}
+	}
+	for i := range uiB.hist {
+		if bytes.Contains(uiB.hist[i], []byte("TOP_SECRET")) {
+			t.Fatalf("bob hist slot %d leaked DM secret", i)
+		}
+	}
+
+	// Re-open DM, have Bob switch to #general while browsing a DM history entry, then Alice closes.
+	// Bob's #general draft must be restored and DM tab + history wiped.
+	if err := uiA.SubmitLine([]byte("/dm bob")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+	if err := uiB.SubmitLine([]byte("/accept alice")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+	uiB.pushHistoryLocked([]byte("SECOND_DM_SECRET"))
+	uiB.histPos = -1
+	uiB.switchTabLocked(0)
+	uiB.setInputLocked([]byte("bob_general_draft"))
+	if !uiB.historyNavLocked(-1) || string(uiB.input) != "SECOND_DM_SECRET" {
+		t.Fatalf("expected bob Up arrow to show SECOND_DM_SECRET, got %q", string(uiB.input))
+	}
+	if err := uiA.SubmitLine([]byte("/close")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+	if string(uiB.input) != "bob_general_draft" || uiB.histPos != -1 {
+		t.Fatalf("expected bob general draft restored after remote DM close, got input=%q histPos=%d", string(uiB.input), uiB.histPos)
+	}
+	if uiB.findDMTabByPeerLocked(peerA) >= 0 {
+		t.Fatal("expected bob DM tab wiped even when not active")
+	}
+
+	// Verify /close works and wipes DM history even while disconnected.
+	uiA.openDMTabLocked(peerB, "bob")
+	offIdx := uiA.findDMTabByPeerLocked(peerB)
+	uiA.switchTabLocked(offIdx)
+	uiA.appendTabMsgLocked(offIdx, time.Now().Unix(), "bob", "OFFLINE_DM_SECRET")
+	offBuf := uiA.tabs[offIdx].lines[0].text
+	uiA.OnDisconnect()
+	if err := uiA.SubmitLine([]byte("/close")); err != nil {
+		t.Fatal(err)
+	}
+	if uiA.curTab != 0 || uiA.tabs[offIdx].used {
+		t.Fatalf("offline /close failed to close DM tab: curTab=%d used=%v", uiA.curTab, uiA.tabs[offIdx].used)
+	}
+	assertAllZero("alice offline", [][]byte{offBuf})
+}

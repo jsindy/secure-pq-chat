@@ -77,9 +77,51 @@ with tempfile.TemporaryDirectory(prefix="tailcat-c-v4-test.") as tmp:
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sodium.h>
 
 static void feed(tc_client_ui *ui, const char *s, int *stop, int *eof) {
     tc_ui_feed_tty(ui, (const uint8_t *)s, strlen(s), stop, eof);
+}
+
+typedef struct {
+    uint8_t ft[64];
+    uint8_t data[64][2048];
+    size_t len[64];
+    size_t count;
+} test_q;
+
+static int test_send_cb(void *ctx, uint8_t ft, const uint8_t *payload, size_t len) {
+    test_q *q = (test_q *)ctx;
+    if (q->count >= 64u || len > sizeof(q->data[0])) return -1;
+    q->ft[q->count] = ft;
+    memcpy(q->data[q->count], payload, len);
+    q->len[q->count] = len;
+    q->count++;
+    return 0;
+}
+
+static void pump_c_uis(tc_client_ui *a, test_q *qa, const uint8_t pid_a[TC_PEER_ID_LEN],
+                       tc_client_ui *b, test_q *qb, const uint8_t pid_b[TC_PEER_ID_LEN]) {
+    for (int round = 0; round < 6; round++) {
+        size_t na = qa->count;
+        qa->count = 0;
+        for (size_t i = 0; i < na; i++) {
+            uint8_t fwd[2048];
+            memcpy(fwd, qa->data[i], qa->len[i]);
+            memcpy(fwd, pid_a, TC_PEER_ID_LEN);
+            if (qa->ft[i] == 'K') tc_ui_on_pair_hs(b, fwd, qa->len[i]);
+            else if (qa->ft[i] == 'P') tc_ui_on_pair_msg(b, fwd, qa->len[i]);
+        }
+        size_t nb = qb->count;
+        qb->count = 0;
+        for (size_t i = 0; i < nb; i++) {
+            uint8_t fwd[2048];
+            memcpy(fwd, qb->data[i], qb->len[i]);
+            memcpy(fwd, pid_b, TC_PEER_ID_LEN);
+            if (qb->ft[i] == 'K') tc_ui_on_pair_hs(a, fwd, qb->len[i]);
+            else if (qb->ft[i] == 'P') tc_ui_on_pair_msg(a, fwd, qb->len[i]);
+        }
+    }
 }
 
 int main(void) {
@@ -209,6 +251,90 @@ int main(void) {
 
     tc_pair_session_clear(&sa);
     tc_pair_session_clear(&sb);
+
+    /* DM close wipes in-memory tab history & DM input history on BOTH initiator and recipient */
+    {
+        tc_trusted_peers tp_a, tp_b;
+        memset(&tp_a, 0, sizeof(tp_a));
+        memset(&tp_b, 0, sizeof(tp_b));
+        memcpy(tp_a.keys[0], id_b.id_pub, 32u); tp_a.count = 1u;
+        memcpy(tp_b.keys[0], id_a.id_pub, 32u); tp_b.count = 1u;
+
+        test_q *qa = calloc(1, sizeof(*qa));
+        test_q *qb = calloc(1, sizeof(*qb));
+        tc_client_ui *ua = calloc(1, sizeof(*ua));
+        tc_client_ui *ub = calloc(1, sizeof(*ub));
+        assert(qa && qb && ua && ub);
+
+        tc_ui_init(ua, "alice", pid_a, &id_a, &tp_a, NULL, NULL, test_send_cb, qa);
+        tc_ui_init(ub, "bob", pid_b, &id_b, &tp_b, NULL, NULL, test_send_cb, qb);
+
+        uint8_t jb[TC_PEER_ID_LEN + TC_PREKEY_BUNDLE_LEN];
+        uint8_t ja[TC_PEER_ID_LEN + TC_PREKEY_BUNDLE_LEN];
+        memcpy(jb, pid_b, TC_PEER_ID_LEN); memcpy(jb + TC_PEER_ID_LEN, raw_b, TC_PREKEY_BUNDLE_LEN);
+        memcpy(ja, pid_a, TC_PEER_ID_LEN); memcpy(ja + TC_PEER_ID_LEN, raw_a, TC_PREKEY_BUNDLE_LEN);
+        tc_ui_on_peer_join(ua, jb, sizeof(jb));
+        tc_ui_on_peer_join(ub, ja, sizeof(ja));
+        pump_c_uis(ua, qa, pid_a, ub, qb, pid_b);
+
+        /* Record #general input history before DM */
+        int stop = 0, eof = 0;
+        feed(ua, "general_keep_a\r", &stop, &eof);
+        feed(ub, "general_keep_b\r", &stop, &eof);
+
+        tc_ui_submit_line(ua, "/dm bob", 7u);
+        pump_c_uis(ua, qa, pid_a, ub, qb, pid_b);
+        tc_ui_submit_line(ub, "/accept alice", 13u);
+        pump_c_uis(ua, qa, pid_a, ub, qb, pid_b);
+
+        /* Exchange DM messages via TTY so DM input history is populated too */
+        feed(ua, "C_TOP_SECRET_A\r", &stop, &eof);
+        pump_c_uis(ua, qa, pid_a, ub, qb, pid_b);
+        feed(ub, "C_TOP_SECRET_B\r", &stop, &eof);
+        pump_c_uis(ua, qa, pid_a, ub, qb, pid_b);
+
+        size_t a_dm = ua->cur_tab, b_dm = ub->cur_tab;
+        assert(a_dm > 0 && ua->tabs[a_dm].is_dm && ua->tabs[a_dm].count > 0);
+        assert(b_dm > 0 && ub->tabs[b_dm].is_dm && ub->tabs[b_dm].count > 0);
+
+        /* Bob types an unsent DM draft */
+        feed(ub, "UNSENT_BOB_SECRET", &stop, &eof);
+        assert(strcmp(ub->input, "UNSENT_BOB_SECRET") == 0);
+
+        /* Alice initiates /close via TTY */
+        feed(ua, "/close\r", &stop, &eof);
+        pump_c_uis(ua, qa, pid_a, ub, qb, pid_b);
+
+        /* Both tabs must be completely zeroed in memory and switched to #general */
+        assert(ua->cur_tab == 0 && sodium_is_zero((const unsigned char *)&ua->tabs[a_dm], sizeof(ua->tabs[a_dm])) == 1);
+        assert(ub->cur_tab == 0 && sodium_is_zero((const unsigned char *)&ub->tabs[b_dm], sizeof(ub->tabs[b_dm])) == 1);
+        assert(ub->inlen == 0 && sodium_is_zero((const unsigned char *)ub->input, sizeof(ub->input)) == 1);
+
+        /* DM entries wiped from input history, #general entries preserved */
+        assert(ua->hist_count == 1u && ub->hist_count == 1u);
+        for (size_t i = 0; i < TC_HIST_MAX; i++) {
+            assert(strstr(ua->hist[i], "C_TOP_SECRET") == NULL);
+            assert(strstr(ub->hist[i], "C_TOP_SECRET") == NULL);
+        }
+        feed(ua, "\033[A", &stop, &eof);
+        assert(strcmp(ua->input, "general_keep_a") == 0);
+        feed(ub, "\033[A", &stop, &eof);
+        assert(strcmp(ub->input, "general_keep_b") == 0);
+
+        /* Offline /close still works and wipes DM tab */
+        tc_ui_submit_line(ua, "/dm bob", 7u);
+        pump_c_uis(ua, qa, pid_a, ub, qb, pid_b);
+        size_t off_dm = ua->cur_tab;
+        assert(off_dm > 0 && ua->tabs[off_dm].is_dm);
+        tc_ui_on_disconnect(ua);
+        tc_ui_submit_line(ua, "/close", 6u);
+        assert(ua->cur_tab == 0 && sodium_is_zero((const unsigned char *)&ua->tabs[off_dm], sizeof(ua->tabs[off_dm])) == 1);
+
+        tc_ui_cleanup(ua);
+        tc_ui_cleanup(ub);
+        free(qa); free(qb); free(ua); free(ub);
+    }
+
     tc_local_identity_clear(&id_a);
     tc_local_identity_clear(&id_b);
 
@@ -252,6 +378,7 @@ int main(void) {
     rc2 = run(tui_cc)
     assert rc2.returncode == 0, rc2.stderr
     env = dict(os.environ, TC_TEST_SESSION_PATH=str(d / "cli.session"))
-    assert run([str(tui_bin)], env=env).returncode == 0
+    rc3 = run([str(tui_bin)], env=env)
+    assert rc3.returncode == 0, (rc3.stdout, rc3.stderr)
 
 print("C v4 unit & fail-closed checks passed: keygen-id, no-OS-nick gate, 0600 enforcement, tc4 invite vectors, TUI editing & focus.")

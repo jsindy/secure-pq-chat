@@ -35,6 +35,20 @@ const (
 
 var errTUIInt = errors.New("tui interrupt")
 
+func nickColorCodeBytes(nick []byte) int {
+	palette := [7]int{36, 32, 35, 94, 91, 96, 95}
+	var h uint32 = 2166136261
+	for i := 0; i < len(nick); i++ {
+		c := nick[i]
+		if c >= 'A' && c <= 'Z' {
+			c = c - 'A' + 'a'
+		}
+		h ^= uint32(c)
+		h *= 16777619
+	}
+	return palette[h%7]
+}
+
 func nickColorCode(nick string) int {
 	palette := [7]int{36, 32, 35, 94, 91, 96, 95}
 	var h uint32 = 2166136261
@@ -51,8 +65,8 @@ func nickColorCode(nick string) int {
 
 type tuiLine struct {
 	stamp int64
-	nick  string
-	text  string
+	nick  []byte
+	text  []byte
 }
 
 type tuiTab struct {
@@ -122,11 +136,13 @@ type ircTUI struct {
 	escState  int
 	escBuf    [32]byte
 	escLen    int
-	hist      [tuiHistMax][]byte
-	histHead  int
-	histCount int
-	histPos   int
-	histDraft []byte
+	hist       [tuiHistMax][]byte
+	histIsDM   [tuiHistMax]bool
+	histPeerID [tuiHistMax][e2eePeerIDLen]byte
+	histHead   int
+	histCount  int
+	histPos    int
+	histDraft  []byte
 
 	focused         bool
 	focusSeen       bool
@@ -281,7 +297,7 @@ func (t *ircTUI) Close() {
 	}
 	t.peers = nil
 	for i := range t.tabs {
-		t.tabs[i].myChain.Clear()
+		t.wipeTabLocked(i)
 	}
 	zeroBytes(t.input)
 	t.input = t.input[:0]
@@ -290,7 +306,12 @@ func (t *ircTUI) Close() {
 	for i := range t.hist {
 		zeroBytes(t.hist[i])
 		t.hist[i] = nil
+		t.histIsDM[i] = false
+		zeroBytes(t.histPeerID[i][:])
 	}
+	t.histHead = 0
+	t.histCount = 0
+	t.histPos = -1
 	if !t.active {
 		t.mu.Unlock()
 		return
@@ -940,17 +961,26 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 		if !p.pair.canDM() {
 			break
 		}
+		hadDM := p.dmState != dmStateNone
 		p.dmState = dmStateNone
 		label := p.displayNick
 		if label == "" {
 			label = p.shortID
 		}
 		idx := t.findDMTabByPeerLocked(p.id)
+		wasCur := idx >= 0 && t.curTab == idx
 		if idx >= 0 {
-			t.appendTabMsgLocked(idx, time.Now().Unix(), "*", label+" closed the DM")
+			hadDM = true
+			t.wipeTabLocked(idx)
 		}
-		if t.active {
+		t.wipeDMInputHistoryLocked(p.id, wasCur)
+		if wasCur {
+			t.switchTabLocked(0)
+		} else if t.active {
 			t.redrawBarsLocked()
+		}
+		if hadDM {
+			t.appendTabMsgLocked(0, time.Now().Unix(), "*", label+" closed the DM (history wiped)")
 		}
 	}
 	t.mu.Unlock()
@@ -1406,8 +1436,10 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 				label = p.shortID
 			}
 			if idx := t.findDMTabByPeerLocked(p.id); idx >= 0 {
-				t.tabs[idx] = tuiTab{}
-				if t.curTab == idx {
+				wasCur := t.curTab == idx
+				t.wipeTabLocked(idx)
+				t.wipeDMInputHistoryLocked(p.id, wasCur)
+				if wasCur {
 					t.switchTabLocked(0)
 				} else if t.active {
 					t.redrawBarsLocked()
@@ -1424,22 +1456,26 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 				t.PrintSys("cannot close #general (use Ctrl-C to exit)")
 				return nil
 			}
-			tab := t.tabs[t.curTab]
-			if !tab.isDM {
-				name := tab.name
+			if !t.tabs[t.curTab].isDM {
+				name := t.tabs[t.curTab].name
 				t.mu.Unlock()
 				return t.partChannel(name)
 			}
+			peerID := t.tabs[t.curTab].peerID
+			name := t.tabs[t.curTab].name
 			var frames []outFrame
-			if p := t.peers[tab.peerID]; p != nil && p.pair.canDM() && p.dmState != dmStateNone {
-				p.dmState = dmStateNone
-				if f, ok := t.encodePairMsgLocked(p, []byte{innerDMClose}); ok {
-					frames = append(frames, f)
+			if !t.disconnected {
+				if p := t.peers[peerID]; p != nil && p.pair.canDM() && p.dmState != dmStateNone {
+					p.dmState = dmStateNone
+					if f, ok := t.encodePairMsgLocked(p, []byte{innerDMClose}); ok {
+						frames = append(frames, f)
+					}
 				}
 			}
-			t.tabs[t.curTab] = tuiTab{}
+			t.wipeTabLocked(t.curTab)
+			t.wipeDMInputHistoryLocked(peerID, true)
 			t.switchTabLocked(0)
-			t.appendTabMsgLocked(0, time.Now().Unix(), "*", "closed DM with "+tab.name)
+			t.appendTabMsgLocked(0, time.Now().Unix(), "*", "closed DM with "+name+" (history wiped)")
 			t.mu.Unlock()
 			return t.flushFrames(frames)
 
@@ -1605,8 +1641,7 @@ func (t *ircTUI) partChannel(name string) error {
 	}
 	cid := t.tabs[idx].chanID
 	cname := t.tabs[idx].name
-	t.tabs[idx].myChain.Clear()
-	t.tabs[idx] = tuiTab{}
+	t.wipeTabLocked(idx)
 	for _, p := range t.peers {
 		delete(p.channels, cid)
 		delete(p.sentKeyID, cid)
@@ -2051,18 +2086,89 @@ func (t *ircTUI) insertByteLocked(b byte) bool {
 	return true
 }
 
+func (t *ircTUI) wipeTabLocked(idx int) {
+	if idx < 0 || idx >= tuiMaxTabs {
+		return
+	}
+	tab := &t.tabs[idx]
+	tab.myChain.Clear()
+	for i := range tab.lines {
+		zeroBytes(tab.lines[i].nick)
+		tab.lines[i].nick = nil
+		zeroBytes(tab.lines[i].text)
+		tab.lines[i].text = nil
+		tab.lines[i].stamp = 0
+	}
+	zeroBytes(tab.chanID[:])
+	zeroBytes(tab.peerID[:])
+	*tab = tuiTab{}
+}
+
+func (t *ircTUI) wipeDMInputHistoryLocked(peerID [e2eePeerIDLen]byte, onTab bool) {
+	if t.histCount > 0 {
+		oldest := (t.histHead + tuiHistMax - t.histCount) % tuiHistMax
+		kept := 0
+		for i := 0; i < t.histCount; i++ {
+			src := (oldest + i) % tuiHistMax
+			if t.histIsDM[src] && t.histPeerID[src] == peerID {
+				zeroBytes(t.hist[src])
+				t.hist[src] = nil
+				t.histIsDM[src] = false
+				zeroBytes(t.histPeerID[src][:])
+				continue
+			}
+			dst := (oldest + kept) % tuiHistMax
+			if dst != src {
+				zeroBytes(t.hist[dst])
+				t.hist[dst] = t.hist[src]
+				t.histIsDM[dst] = t.histIsDM[src]
+				t.histPeerID[dst] = t.histPeerID[src]
+				t.hist[src] = nil
+				t.histIsDM[src] = false
+				zeroBytes(t.histPeerID[src][:])
+			}
+			kept++
+		}
+		t.histCount = kept
+		t.histHead = (oldest + kept) % tuiHistMax
+	}
+	if onTab {
+		zeroBytes(t.input)
+		t.input = t.input[:0]
+		t.cursor = 0
+		t.viewStart = 0
+		t.histPos = -1
+		zeroBytes(t.histDraft)
+		t.histDraft = nil
+	} else if t.histPos != -1 {
+		t.histPos = -1
+		t.setInputLocked(t.histDraft)
+		zeroBytes(t.histDraft)
+		t.histDraft = nil
+	}
+}
+
 func (t *ircTUI) pushHistoryLocked(line []byte) {
 	if len(line) == 0 {
 		return
 	}
+	isDM := t.tabs[t.curTab].used && t.tabs[t.curTab].isDM
+	var peerID [e2eePeerIDLen]byte
+	if isDM {
+		peerID = t.tabs[t.curTab].peerID
+	}
 	if t.histCount > 0 {
 		lastIdx := (t.histHead + tuiHistMax - 1) % tuiHistMax
-		if bytes.Equal(t.hist[lastIdx], line) {
+		if bytes.Equal(t.hist[lastIdx], line) &&
+			t.histIsDM[lastIdx] == isDM &&
+			(!isDM || t.histPeerID[lastIdx] == peerID) {
 			return
 		}
 	}
 	zeroBytes(t.hist[t.histHead])
 	t.hist[t.histHead] = append([]byte(nil), line...)
+	t.histIsDM[t.histHead] = isDM
+	t.histPeerID[t.histHead] = peerID
 	t.histHead = (t.histHead + 1) % tuiHistMax
 	if t.histCount < tuiHistMax {
 		t.histCount++
@@ -2169,21 +2275,30 @@ func formatChatStamp(stamp int64) string {
 	return tm.Format("15:04:05")
 }
 
-func (t *ircTUI) appendChatLineLocked(b *bytes.Buffer, stamp int64, sn, st string) {
+func (t *ircTUI) appendChatLineLocked(b *bytes.Buffer, stamp int64, sn, st []byte) {
 	ts := formatChatStamp(stamp)
 	fmt.Fprintf(b, "\033[%d;1H\r\n", t.rows-3)
-	if sn == "*" {
+	if len(sn) == 1 && sn[0] == '*' {
 		if t.useColor {
-			fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[33m* %s\033[0m", ts, st)
+			fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[33m* ", ts)
+			b.Write(st)
+			b.WriteString("\033[0m")
 		} else {
-			fmt.Fprintf(b, "[%s] * %s", ts, st)
+			fmt.Fprintf(b, "[%s] * ", ts)
+			b.Write(st)
 		}
 		return
 	}
 	if t.useColor {
-		fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[1;%dm%s\033[0m: %s", ts, nickColorCode(sn), sn, st)
+		fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[1;%dm", ts, nickColorCodeBytes(sn))
+		b.Write(sn)
+		b.WriteString("\033[0m: ")
+		b.Write(st)
 	} else {
-		fmt.Fprintf(b, "[%s] %s: %s", ts, sn, st)
+		fmt.Fprintf(b, "[%s] ", ts)
+		b.Write(sn)
+		b.WriteString(": ")
+		b.Write(st)
 	}
 }
 
@@ -2229,6 +2344,7 @@ func (t *ircTUI) fullRedrawLocked() {
 	t.appendHintBarLocked(&b)
 	t.appendInputBarLocked(&b)
 	_, _ = t.out.Write(b.Bytes())
+	zeroBytes(b.Bytes())
 }
 
 func (t *ircTUI) Resize() {
@@ -2244,7 +2360,11 @@ func (t *ircTUI) appendTabMsgLocked(tabIdx int, stamp int64, sn, st string) {
 		return
 	}
 	tab := &t.tabs[tabIdx]
-	tab.lines[tab.head] = tuiLine{stamp: stamp, nick: sn, text: st}
+	zeroBytes(tab.lines[tab.head].nick)
+	zeroBytes(tab.lines[tab.head].text)
+	nickBuf := append([]byte(nil), sn...)
+	textBuf := append([]byte(nil), st...)
+	tab.lines[tab.head] = tuiLine{stamp: stamp, nick: nickBuf, text: textBuf}
 	tab.head = (tab.head + 1) % tuiTabLines
 	if tab.count < tuiTabLines {
 		tab.count++
@@ -2263,9 +2383,10 @@ func (t *ircTUI) appendTabMsgLocked(tabIdx int, stamp int64, sn, st string) {
 
 	if tabIdx == t.curTab {
 		var b bytes.Buffer
-		t.appendChatLineLocked(&b, stamp, sn, st)
+		t.appendChatLineLocked(&b, stamp, nickBuf, textBuf)
 		t.appendInputBarLocked(&b)
 		_, _ = t.out.Write(b.Bytes())
+		zeroBytes(b.Bytes())
 	} else {
 		tab.unread = true
 		t.redrawBarsLocked()
