@@ -931,11 +931,14 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             int first = (p->nick[0] == '\0');
             p->got_hello = 1;
             (void)snprintf(p->nick, sizeof(p->nick), "%s", nick);
-            if (collision) (void)snprintf(p->display_nick, sizeof(p->display_nick), "%s%s", nick, p->short_id);
-            else (void)snprintf(p->display_nick, sizeof(p->display_nick), "%s", nick);
+            char suffix[sizeof(p->short_id)] = {0};
+            if (collision) memcpy(suffix, p->short_id, sizeof(suffix) - 1u);
+            char display_nick[sizeof(p->display_nick)] = {0};
+            (void)snprintf(display_nick, sizeof(display_nick), "%s%s", nick, suffix);
+            memcpy(p->display_nick, display_nick, sizeof(p->display_nick));
 
             int dm_idx = find_dm_tab_by_peer(ui, p->id);
-            if (dm_idx >= 0) (void)snprintf(ui->tabs[dm_idx].name, sizeof(ui->tabs[dm_idx].name), "%s", p->display_nick);
+            if (dm_idx >= 0) (void)snprintf(ui->tabs[dm_idx].name, sizeof(ui->tabs[dm_idx].name), "%s", display_nick);
             if (first) {
                 (void)snprintf(msg, sizeof(msg), "peer %s is %s", p->short_id, p->display_nick);
                 tc_ui_print_sys_tab(ui, 0, msg);

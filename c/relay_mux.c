@@ -449,8 +449,10 @@ int tc_relay_mux_start(tc_relay_mux **out, tc_derp *connected, const tc_relay_in
 fail:
     sodium_memzero(key, sizeof(key));
     if (m) {
-        if (cv_ok) pthread_cond_destroy(&m->cv); if (mu_ok) pthread_mutex_destroy(&m->mu);
-        if (m->wake[0] >= 0) close(m->wake[0]); if (m->wake[1] >= 0) close(m->wake[1]);
+        if (cv_ok) pthread_cond_destroy(&m->cv);
+        if (mu_ok) pthread_mutex_destroy(&m->mu);
+        if (m->wake[0] >= 0) close(m->wake[0]);
+        if (m->wake[1] >= 0) close(m->wake[1]);
         sodium_memzero(m, sizeof(*m)); free(m);
     }
     return -1;

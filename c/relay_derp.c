@@ -628,7 +628,7 @@ int tc_derp_open(tc_derp **out, const char *host, const char *port, const char *
     } else {
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
         if (SSL_set_tlsext_host_name(c->ssl, host) != 1 ||
-            SSL_set1_host(c->ssl, host) != 1) {
+            X509_VERIFY_PARAM_set1_host(param, host, 0) != 1) {
             tc_derp_close(c);
             return -1;
         }

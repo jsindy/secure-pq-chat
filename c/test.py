@@ -1,5 +1,5 @@
 from pathlib import Path
-import os, stat, subprocess, sys, tempfile
+import os, shlex, stat, subprocess, sys, tempfile
 
 if len(sys.argv) < 2:
     raise SystemExit("usage: test.py C_BIN [OPENSSL]")
@@ -43,12 +43,17 @@ with tempfile.TemporaryDirectory(prefix="tailcat-c-v4-test.") as tmp:
     # 4. compile & run C tc4 invite unit vector test
     c_dir = Path(__file__).resolve().parent
     inv_bin = d / "relay_invite_test"
-    sodium_prefix = subprocess.run(["brew", "--prefix", "libsodium"], capture_output=True, text=True).stdout.strip()
-    cc_cmd = ["cc", "-std=c17", "-Wall", "-Wextra", "-Wconversion", "-Werror",
-              str(c_dir / "relay_invite_test.c"), str(c_dir / "relay_invite.c"),
-              "-o", str(inv_bin), "-lsodium"]
+    sodium_prefix = os.environ.get("SODIUM_PREFIX")
     if sodium_prefix:
-        cc_cmd = cc_cmd[:6] + [f"-I{sodium_prefix}/include", f"-L{sodium_prefix}/lib"] + cc_cmd[6:]
+        sodium_flags = [f"-I{sodium_prefix}/include", f"-L{sodium_prefix}/lib", "-lsodium"]
+    else:
+        sodium_flags = shlex.split(subprocess.check_output(
+            [os.environ.get("PKG_CONFIG", "pkg-config"), "--cflags", "--libs", "libsodium"],
+            text=True))
+    cc_cmd = shlex.split(os.environ.get("CC", "cc")) + [
+        "-std=c17", "-Wall", "-Wextra", "-Wconversion", "-Werror",
+        str(c_dir / "relay_invite_test.c"), str(c_dir / "relay_invite.c"),
+        "-o", str(inv_bin), *sodium_flags]
     rc = run(cc_cmd)
     assert rc.returncode == 0, rc.stderr
     assert run([str(inv_bin)]).returncode == 0

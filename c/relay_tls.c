@@ -39,10 +39,12 @@ SSL_CTX *tc_relay_tls_host(uint8_t pin[32]){
       X509_gmtime_adj(X509_getm_notBefore(cert),-300)!=NULL&&
       X509_gmtime_adj(X509_getm_notAfter(cert),7L*24L*60L*60L)!=NULL;
     if(ok){
-        X509_NAME *name=X509_get_subject_name(cert);
+        X509_NAME *name=X509_NAME_new();
         ok=name&&X509_NAME_add_entry_by_txt(name,"CN",MBSTRING_ASC,
           (const unsigned char *)"Tailcat relay host",-1,-1,0)==1&&
-          X509_set_issuer_name(cert,name)==1&&X509_sign(cert,key,NULL)>0;
+          X509_set_subject_name(cert,name)==1&&X509_set_issuer_name(cert,name)==1&&
+          X509_sign(cert,key,NULL)>0;
+        X509_NAME_free(name);
     }
     if(ok)ok=X509_digest(cert,EVP_sha256(),pin,&n)==1&&n==32&&
       SSL_CTX_use_certificate(ctx,cert)==1&&SSL_CTX_use_PrivateKey(ctx,key)==1&&
@@ -58,9 +60,14 @@ static int verify_pin(X509_STORE_CTX *xs,void *arg){
     if(!leaf||!want)return 0;
     EVP_PKEY *key=X509_get0_pubkey(leaf);
     uint8_t got[32],zero[32]={0};unsigned int n=0;
+#if OPENSSL_VERSION_MAJOR >= 4
+    int valid_time=X509_check_certificate_times(NULL,leaf,NULL)==1;
+#else
     int before=X509_cmp_current_time(X509_get0_notBefore(leaf));
     int after=X509_cmp_current_time(X509_get0_notAfter(leaf));
-    int ok=key&&EVP_PKEY_is_a(key,"ED25519")&&before<0&&after>0&&
+    int valid_time=before<0&&after>0;
+#endif
+    int ok=key&&EVP_PKEY_is_a(key,"ED25519")&&valid_time&&
            CRYPTO_memcmp(want,zero,32)!=0&&X509_digest(leaf,EVP_sha256(),got,&n)==1&&
            n==32&&CRYPTO_memcmp(want,got,32)==0;
     OPENSSL_cleanse(got,sizeof got);
