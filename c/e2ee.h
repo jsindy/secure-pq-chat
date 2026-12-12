@@ -14,18 +14,23 @@
 #define TC_MLKEM_CT_LEN      1088u
 #define TC_PAIR_NONCE_LEN    32u
 #define TC_PREKEY_BUNDLE_LEN (TC_ED25519_PUB_LEN + TC_X25519_PUB_LEN + TC_MLKEM_EK_LEN + TC_ED25519_SIG_LEN) /* 1312 */
-#define TC_PAIR_INIT_LEN     (TC_X25519_PUB_LEN + TC_MLKEM_CT_LEN + TC_PAIR_NONCE_LEN + TC_ED25519_SIG_LEN) /* 1216 */
-#define TC_PAIR_ACK_LEN      (TC_PAIR_NONCE_LEN + TC_ED25519_SIG_LEN) /* 96 */
-#define TC_PAIR_CONFIRM_LEN  TC_PAIR_NONCE_LEN /* 32 */
-#define TC_GCM_TAG_LEN       16u
-#define TC_MAX_BUCKET        1536u
-#define TC_MAX_RATCHET_SKIP  64u
-#define TC_MAX_SEEN_TH       1024u
+#define TC_PAIR_INIT_LEN       (TC_X25519_PUB_LEN + TC_MLKEM_CT_LEN + TC_PAIR_NONCE_LEN + TC_ED25519_SIG_LEN) /* 1216 */
+#define TC_PAIR_ACK_LEN        (TC_PAIR_NONCE_LEN + TC_ED25519_SIG_LEN) /* 96 */
+#define TC_PAIR_ACK_RK_LEN     (TC_PAIR_ACK_LEN + 32u) /* 128 */
+#define TC_PAIR_CONFIRM_LEN    TC_PAIR_NONCE_LEN /* 32 */
+#define TC_PAIR_CONFIRM_RK_LEN (TC_PAIR_CONFIRM_LEN + 32u) /* 64 */
+#define TC_GCM_TAG_LEN         16u
+#define TC_MAX_BUCKET          1536u
+#define TC_MAX_RATCHET_SKIP    64u
+#define TC_MAX_SEEN_TH         1024u
 
 enum {
-    TC_PAIR_SUB_INIT    = 0x01,
-    TC_PAIR_SUB_ACK     = 0x02,
-    TC_PAIR_SUB_CONFIRM = 0x03
+    TC_PAIR_SUB_INIT       = 0x01,
+    TC_PAIR_SUB_ACK        = 0x02,
+    TC_PAIR_SUB_CONFIRM    = 0x03,
+    TC_PAIR_SUB_INIT_RK    = 0x11,
+    TC_PAIR_SUB_ACK_RK     = 0x12,
+    TC_PAIR_SUB_CONFIRM_RK = 0x13
 };
 
 enum {
@@ -69,13 +74,16 @@ typedef struct {
 typedef struct {
     int state;
     int is_initiator;
-    int verified; /* HARD GATE: must be 1 before sending/accepting nick, channel keys, or DM content */
+    int use_room_key;
+    int room_verified; /* Unlocks channel Sender Keys & nick exchange (room-key HMAC proofs verified) */
+    int id_verified;   /* Unlocks /dm (out-of-band /verify SAS or --trusted-peers) */
 
     uint8_t local_peer_id[TC_PEER_ID_LEN];
     uint8_t peer_id[TC_PEER_ID_LEN];
     tc_peer_bundle peer_bundle;
 
     uint8_t pending_th1[32];
+    uint8_t pending_th2[32];
     uint8_t pending_init_nonce[TC_PAIR_NONCE_LEN];
     uint8_t pending_ss_x[32];
     uint8_t pending_ss_m[32];
@@ -100,6 +108,7 @@ typedef struct {
 } tc_sender_chain;
 
 void tc_compute_channel_id(const char *name, uint8_t out[TC_CHAN_ID_LEN]);
+void tc_compute_channel_id_keyed(const char *name, const uint8_t *room_key, uint8_t out[TC_CHAN_ID_LEN]);
 void tc_format_sas(const uint8_t sas[8], char out[20]);
 int tc_verify_sas_input(const uint8_t expected[8], const char *user_input);
 
@@ -110,12 +119,15 @@ void tc_local_identity_encode_bundle(const tc_local_identity *li, uint8_t out[TC
 
 int tc_parse_verify_prekey_bundle(const uint8_t *raw, size_t len, tc_peer_bundle *out);
 
+int tc_pair_can_channel(const tc_pair_session *p);
+int tc_pair_can_dm(const tc_pair_session *p);
 void tc_pair_session_clear(tc_pair_session *p);
 int tc_pair_initiate(tc_pair_session *p,
                      const tc_local_identity *local,
                      const uint8_t local_peer_id[TC_PEER_ID_LEN],
                      const uint8_t peer_id[TC_PEER_ID_LEN],
                      const tc_peer_bundle *bundle,
+                     const uint8_t *room_key,
                      uint8_t out_init[TC_PAIR_INIT_LEN]);
 int tc_pair_respond(tc_pair_session *p,
                     tc_local_identity *local,
@@ -123,12 +135,15 @@ int tc_pair_respond(tc_pair_session *p,
                     const uint8_t peer_id[TC_PEER_ID_LEN],
                     const tc_peer_bundle *bundle,
                     const uint8_t *init_body, size_t init_len,
-                    uint8_t out_ack[TC_PAIR_ACK_LEN]);
+                    const uint8_t *room_key,
+                    uint8_t *out_ack, size_t out_ack_cap, size_t *out_ack_len);
 int tc_pair_finish_ack(tc_pair_session *p,
                        const uint8_t *ack_body, size_t ack_len,
-                       uint8_t out_confirm[TC_PAIR_CONFIRM_LEN]);
+                       const uint8_t *room_key,
+                       uint8_t *out_confirm, size_t out_confirm_cap, size_t *out_confirm_len);
 int tc_pair_finish_confirm(tc_pair_session *p,
-                           const uint8_t *confirm_body, size_t confirm_len);
+                           const uint8_t *confirm_body, size_t confirm_len,
+                           const uint8_t *room_key);
 
 int tc_pair_encrypt(tc_pair_session *p,
                     const uint8_t *inner, size_t inner_len,

@@ -23,12 +23,19 @@ static SSL_CTX *new_ctx(int server){
     return ctx;
 }
 
-SSL_CTX *tc_relay_tls_host(uint8_t pin[32]){
+SSL_CTX *tc_relay_tls_host_ex(uint8_t pin[32], uint8_t ed_seed_out[32],
+                              uint8_t *cert_der_out, size_t cert_der_cap, size_t *cert_der_len_out){
     if(!pin)return NULL;
     memset(pin,0,32);
+    if(ed_seed_out)memset(ed_seed_out,0,32);
+    if(cert_der_len_out)*cert_der_len_out=0;
     ERR_clear_error();
     SSL_CTX *ctx=new_ctx(1);
-    EVP_PKEY *key=EVP_PKEY_Q_keygen(NULL,NULL,"ED25519");
+    uint8_t seed[32];
+    EVP_PKEY *key=NULL;
+    if(RAND_bytes(seed,(int)sizeof seed)==1){
+        key=EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519,NULL,seed,sizeof seed);
+    }
     X509 *cert=X509_new();
     BIGNUM *serial=BN_new();
     uint8_t r[16]; unsigned int n=0;
@@ -49,8 +56,59 @@ SSL_CTX *tc_relay_tls_host(uint8_t pin[32]){
     if(ok)ok=X509_digest(cert,EVP_sha256(),pin,&n)==1&&n==32&&
       SSL_CTX_use_certificate(ctx,cert)==1&&SSL_CTX_use_PrivateKey(ctx,key)==1&&
       SSL_CTX_check_private_key(ctx)==1;
+    if(ok&&cert_der_out&&cert_der_len_out){
+        int dlen=i2d_X509(cert,NULL);
+        if(dlen>0&&(size_t)dlen<=cert_der_cap){
+            unsigned char *p=cert_der_out;
+            int wlen=i2d_X509(cert,&p);
+            if(wlen==dlen)*cert_der_len_out=(size_t)wlen;
+            else ok=0;
+        }else ok=0;
+    }
+    if(ok&&ed_seed_out)memcpy(ed_seed_out,seed,32);
+    OPENSSL_cleanse(seed,sizeof seed);
     OPENSSL_cleanse(r,sizeof r);BN_free(serial);X509_free(cert);EVP_PKEY_free(key);
-    if(!ok){memset(pin,0,32);SSL_CTX_free(ctx);return NULL;}
+    if(!ok){
+        memset(pin,0,32);
+        if(ed_seed_out)OPENSSL_cleanse(ed_seed_out,32);
+        if(cert_der_len_out)*cert_der_len_out=0;
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+SSL_CTX *tc_relay_tls_host(uint8_t pin[32]){
+    return tc_relay_tls_host_ex(pin,NULL,NULL,0,NULL);
+}
+
+SSL_CTX *tc_relay_tls_host_load(const uint8_t ed_seed[32],
+                                const uint8_t *cert_der, size_t cert_der_len,
+                                uint8_t pin_out[32]){
+    if(!ed_seed||!cert_der||cert_der_len==0||cert_der_len>4096u||!pin_out)return NULL;
+    memset(pin_out,0,32);
+    ERR_clear_error();
+    SSL_CTX *ctx=new_ctx(1);
+    EVP_PKEY *key=EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519,NULL,ed_seed,32);
+    const unsigned char *p=cert_der;
+    X509 *cert=d2i_X509(NULL,&p,(long)cert_der_len);
+    unsigned int n=0;
+    int valid_time=0;
+    if(cert){
+#if OPENSSL_VERSION_MAJOR >= 4
+        valid_time=X509_check_certificate_times(NULL,cert,NULL)==1;
+#else
+        valid_time=X509_cmp_current_time(X509_get0_notBefore(cert))<0&&
+                   X509_cmp_current_time(X509_get0_notAfter(cert))>0;
+#endif
+    }
+    int ok=ctx&&key&&cert&&(size_t)(p-cert_der)==cert_der_len&&valid_time&&
+      X509_digest(cert,EVP_sha256(),pin_out,&n)==1&&n==32&&
+      SSL_CTX_use_certificate(ctx,cert)==1&&SSL_CTX_use_PrivateKey(ctx,key)==1&&
+      SSL_CTX_check_private_key(ctx)==1;
+    if(cert)X509_free(cert);
+    if(key)EVP_PKEY_free(key);
+    if(!ok){memset(pin_out,0,32);SSL_CTX_free(ctx);return NULL;}
     return ctx;
 }
 

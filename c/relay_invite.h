@@ -2,6 +2,10 @@
 #define TC_RELAY_INVITE_H
 #include <stdint.h>
 #define TC_RELAY_INVITE_CHARS 148
+#define TC_ROOM_KEY_BYTES 32
+#define TC_ROOM_KEY_CHARS 43
+#define TC_RELAY_INVITE_WITH_KEY_CHARS (TC_RELAY_INVITE_CHARS + 1 + TC_ROOM_KEY_CHARS)
+#define TC_RELAY_INVITE_INPUT_MAX 256
 typedef struct {
     uint16_t region;
     uint64_t expires;
@@ -9,5 +13,12 @@ typedef struct {
 } tc_relay_invite;
 int tc_invite_encode(const tc_relay_invite *, uint64_t now, char out[TC_RELAY_INVITE_CHARS + 1]);
 int tc_invite_parse(const char *, uint64_t now, tc_relay_invite *);
+int tc_room_key_encode(const uint8_t key[TC_ROOM_KEY_BYTES], char out[TC_ROOM_KEY_CHARS + 1]);
+int tc_room_key_parse(const char *s, uint8_t out[TC_ROOM_KEY_BYTES]);
+int tc_invite_parse_with_room_key(const char *s, uint64_t now, tc_relay_invite *out,
+                                  uint8_t room_key_out[TC_ROOM_KEY_BYTES], int *has_room_key_out);
+int tc_invite_format_with_room_key(const char bare[TC_RELAY_INVITE_CHARS + 1],
+                                   const uint8_t room_key[TC_ROOM_KEY_BYTES],
+                                   char out[TC_RELAY_INVITE_WITH_KEY_CHARS + 1]);
 #endif
 

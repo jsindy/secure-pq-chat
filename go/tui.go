@@ -96,6 +96,7 @@ type ircTUI struct {
 	active       bool
 	useColor     bool
 	isP2P        bool
+	disconnected bool
 	inFd         int
 	outFd        int
 	out          io.Writer
@@ -106,6 +107,10 @@ type ircTUI struct {
 	myPeerID     [e2eePeerIDLen]byte
 	localID      *localIdentity
 	trustedPeers [][32]byte
+	hasRoomKey   bool
+	roomKey      [relayRoomKeyBytes]byte
+	bareInvite   []byte
+	shareInvite  []byte
 	writeFrame   func(frameType byte, body []byte) error
 
 	peers        map[[e2eePeerIDLen]byte]*roomPeer
@@ -145,6 +150,8 @@ func newClientUI(
 	myPeerID [e2eePeerIDLen]byte,
 	localID *localIdentity,
 	trustedPeers [][32]byte,
+	roomKey *[relayRoomKeyBytes]byte,
+	bareInvite []byte,
 	writeFrame func(frameType byte, body []byte) error,
 ) *ircTUI {
 	t := &ircTUI{
@@ -164,7 +171,17 @@ func newClientUI(
 		isKitty:         os.Getenv("KITTY_WINDOW_ID") != "",
 		inMux:           os.Getenv("TMUX") != "" || os.Getenv("STY") != "",
 	}
-	genID := computeChannelID("#general")
+	if len(bareInvite) > 0 {
+		t.bareInvite = append([]byte(nil), bareInvite...)
+	}
+	if roomKey != nil {
+		t.hasRoomKey = true
+		t.roomKey = *roomKey
+		if len(t.bareInvite) > 0 {
+			t.shareInvite = formatRelayInviteWithRoomKey(t.bareInvite, t.roomKey)
+		}
+	}
+	genID := t.channelID("#general")
 	t.tabs[0] = tuiTab{used: true, isDM: false, name: "#general", chanID: genID}
 	_ = t.tabs[0].myChain.Rotate()
 	t.curTab = 0
@@ -222,11 +239,40 @@ func (t *ircTUI) IsTTY() bool {
 	return a
 }
 
+func (t *ircTUI) roomKeyPtr() *[relayRoomKeyBytes]byte {
+	if t != nil && t.hasRoomKey {
+		return &t.roomKey
+	}
+	return nil
+}
+
+func (t *ircTUI) channelID(name string) [e2eeChanIDLen]byte {
+	return computeChannelIDWithKey(name, t.roomKeyPtr())
+}
+
+func (t *ircTUI) ShareInvite() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.hasRoomKey && len(t.shareInvite) > 0 {
+		return string(t.shareInvite)
+	}
+	return ""
+}
+
 func (t *ircTUI) Close() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
+	zeroBytes(t.roomKey[:])
+	t.hasRoomKey = false
+	zeroBytes(t.bareInvite)
+	t.bareInvite = nil
+	zeroBytes(t.shareInvite)
+	t.shareInvite = nil
 	for _, p := range t.peers {
 		p.pair.Clear()
 		for _, sc := range p.senderKeys {
@@ -270,8 +316,18 @@ func (t *ircTUI) Close() {
 }
 
 func (t *ircTUI) flushFrames(frames []outFrame) error {
+	t.mu.Lock()
+	wf := t.writeFrame
+	disc := t.disconnected
+	t.mu.Unlock()
+	if wf == nil || disc {
+		for _, f := range frames {
+			zeroBytes(f.body)
+		}
+		return nil
+	}
 	for _, f := range frames {
-		if err := t.writeFrame(f.ft, f.body); err != nil {
+		if err := wf(f.ft, f.body); err != nil {
 			zeroBytes(f.body)
 			return err
 		}
@@ -280,15 +336,74 @@ func (t *ircTUI) flushFrames(frames []outFrame) error {
 	return nil
 }
 
+func (t *ircTUI) OnDisconnect() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.disconnected = true
+	t.isP2P = false
+	t.writeFrame = nil
+	for _, p := range t.peers {
+		p.pair.Clear()
+		for _, sc := range p.senderKeys {
+			sc.Clear()
+		}
+	}
+	t.peers = make(map[[e2eePeerIDLen]byte]*roomPeer)
+	for i := range t.tabs {
+		if t.tabs[i].used && !t.tabs[i].isDM {
+			_ = t.tabs[i].myChain.Rotate()
+			t.tabs[i].needRotate = false
+		}
+	}
+	t.appendTabMsgLocked(0, time.Now().Unix(), "*", "disconnected from host — reconnecting...")
+	if t.active {
+		t.redrawBarsLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (t *ircTUI) OnReconnect(newPeerID [e2eePeerIDLen]byte, writeFrame func(frameType byte, body []byte) error) error {
+	if t == nil {
+		return nil
+	}
+	var frames []outFrame
+	t.mu.Lock()
+	t.myPeerID = newPeerID
+	t.writeFrame = writeFrame
+	t.disconnected = false
+	for i := range t.tabs {
+		tab := &t.tabs[i]
+		if tab.used && !tab.isDM {
+			if !tab.myChain.active {
+				_ = tab.myChain.Rotate()
+			}
+			frames = append(frames, outFrame{ft: relayFrameChanJoin, body: append([]byte(nil), tab.chanID[:]...)})
+		}
+	}
+	t.appendTabMsgLocked(0, time.Now().Unix(), "*", fmt.Sprintf("reconnected as %s (%s)", t.nick, formatPeerIDShort(newPeerID)))
+	if t.active {
+		t.redrawBarsLocked()
+	}
+	t.mu.Unlock()
+	return t.flushFrames(frames)
+}
+
 func (t *ircTUI) JoinChannel(name string) error {
 	name = strings.ToLower(name)
 	if !validChannelName(name) {
 		return errors.New("invalid channel name")
 	}
-	cid := computeChannelID(name)
 	var frames []outFrame
 
 	t.mu.Lock()
+	if t.disconnected {
+		t.mu.Unlock()
+		t.PrintSys("offline — waiting to reconnect (Ctrl-C to quit)")
+		return nil
+	}
+	cid := t.channelID(name)
 	idx := t.findChanTabLocked(cid)
 	if idx < 0 {
 		idx = t.openChanTabLocked(name, cid)
@@ -304,9 +419,9 @@ func (t *ircTUI) JoinChannel(name string) error {
 		_ = t.tabs[idx].myChain.Rotate()
 	}
 	frames = append(frames, outFrame{ft: relayFrameChanJoin, body: append([]byte(nil), cid[:]...)})
-	// Distribute our Sender Key ONLY to already-verified peers in this channel.
+	// Distribute our Sender Key ONLY to channel-authorized peers in this channel.
 	for _, p := range t.peers {
-		if p.pair.verified && p.channels[cid] {
+		if p.pair.canChannel() && p.channels[cid] {
 			if f, ok := t.buildSenderKeyFrameLocked(p, &t.tabs[idx]); ok {
 				frames = append(frames, f)
 			}
@@ -324,7 +439,7 @@ func (t *ircTUI) JoinChannel(name string) error {
 }
 
 func (t *ircTUI) encodePairMsgLocked(p *roomPeer, inner []byte) (outFrame, bool) {
-	if !p.pair.verified {
+	if !p.pair.canChannel() {
 		return outFrame{}, false
 	}
 	seq, ct, err := p.pair.encryptPair(inner)
@@ -353,7 +468,7 @@ func (t *ircTUI) buildSyncReqFrameLocked(p *roomPeer) (outFrame, bool) {
 }
 
 func (t *ircTUI) buildSenderKeyFrameLocked(p *roomPeer, tab *tuiTab) (outFrame, bool) {
-	if !p.pair.verified || tab == nil || !tab.used || tab.isDM || !tab.myChain.active || tab.needRotate {
+	if !p.pair.canChannel() || tab == nil || !tab.used || tab.isDM || !tab.myChain.active || tab.needRotate {
 		return outFrame{}, false
 	}
 	if !p.gotHello && p.sentKeyID[tab.chanID] == tab.myChain.keyID {
@@ -381,24 +496,7 @@ func (t *ircTUI) buildSenderKeyFrameLocked(p *roomPeer, tab *tuiTab) (outFrame, 
 	return f, ok
 }
 
-func (t *ircTUI) onPairReadyLocked(p *roomPeer) []outFrame {
-	if isTrustedPeerKey(t.trustedPeers, p.pair.peerBundle.idPub) {
-		return t.markPeerVerifiedLocked(p, "preverified identity")
-	}
-	t.appendTabMsgLocked(0, time.Now().Unix(), "*",
-		fmt.Sprintf("peer %s connected [UNVERIFIED] — your code: %s (compare out-of-band, then run /verify %s <peer's code>)",
-			p.shortID, formatSASCode(p.pair.sas), p.shortID))
-	return nil
-}
-
-func (t *ircTUI) markPeerVerifiedLocked(p *roomPeer, reason string) []outFrame {
-	if p.pair.state != pairStateReady {
-		return nil
-	}
-	p.pair.verified = true
-	t.appendTabMsgLocked(0, time.Now().Unix(), "*",
-		fmt.Sprintf("peer %s verified (%s) | SAS %s", p.shortID, reason, formatSASCode(p.pair.sas)))
-
+func (t *ircTUI) sendPeerUnlockFramesLocked(p *roomPeer) []outFrame {
 	var frames []outFrame
 	if f, ok := t.buildHelloFrameLocked(p); ok {
 		frames = append(frames, f)
@@ -420,6 +518,40 @@ func (t *ircTUI) markPeerVerifiedLocked(p *roomPeer, reason string) []outFrame {
 	return frames
 }
 
+func (t *ircTUI) onPairReadyLocked(p *roomPeer) []outFrame {
+	if isTrustedPeerKey(t.trustedPeers, p.pair.peerBundle.idPub) {
+		if t.hasRoomKey && p.pair.useRoomKey {
+			p.pair.roomVerified = true
+		}
+		return t.markPeerVerifiedLocked(p, "preverified identity")
+	}
+	if t.hasRoomKey && p.pair.useRoomKey {
+		p.pair.roomVerified = true
+		t.appendTabMsgLocked(0, time.Now().Unix(), "*",
+			fmt.Sprintf("peer %s connected [ROOM MEMBER] | SAS %s (channels unlocked; run /verify %s <SAS> to enable /dm)",
+				p.shortID, formatSASCode(p.pair.sas), p.shortID))
+		return t.sendPeerUnlockFramesLocked(p)
+	}
+	t.appendTabMsgLocked(0, time.Now().Unix(), "*",
+		fmt.Sprintf("peer %s connected [UNVERIFIED] — your code: %s (compare out-of-band, then run /verify %s <peer's code>)",
+			p.shortID, formatSASCode(p.pair.sas), p.shortID))
+	return nil
+}
+
+func (t *ircTUI) markPeerVerifiedLocked(p *roomPeer, reason string) []outFrame {
+	if p.pair.state != pairStateReady {
+		return nil
+	}
+	wasUnlocked := p.pair.canChannel()
+	p.pair.idVerified = true
+	t.appendTabMsgLocked(0, time.Now().Unix(), "*",
+		fmt.Sprintf("peer %s verified (%s) | SAS %s", p.shortID, reason, formatSASCode(p.pair.sas)))
+	if wasUnlocked {
+		return nil
+	}
+	return t.sendPeerUnlockFramesLocked(p)
+}
+
 func (t *ircTUI) rotateChannelKeyLocked(tab *tuiTab) []outFrame {
 	if tab == nil || !tab.used || tab.isDM {
 		return nil
@@ -431,7 +563,7 @@ func (t *ircTUI) rotateChannelKeyLocked(tab *tuiTab) []outFrame {
 	var frames []outFrame
 	for _, p := range t.peers {
 		// HARD GATE: never send rotated Sender Key to unverified peers.
-		if p.pair.verified && p.channels[tab.chanID] {
+		if p.pair.canChannel() && p.channels[tab.chanID] {
 			if f, ok := t.buildSenderKeyFrameLocked(p, tab); ok {
 				frames = append(frames, f)
 			}
@@ -474,13 +606,18 @@ func (t *ircTUI) HandlePeerJoin(body []byte) {
 	p.pair.peerBundle = bundle
 	t.peers[peerID] = p
 
-	// Deterministic initiator: higher peer_id sends PAIR_INIT.
+	// Deterministic initiator: higher peer_id sends PAIR_INIT (or PAIR_INIT_RK in room-key mode).
 	if bytes.Compare(t.myPeerID[:], peerID[:]) > 0 {
-		initBody, ierr := p.pair.initiate(t.localID, t.myPeerID, peerID, bundle)
+		rk := t.roomKeyPtr()
+		initBody, ierr := p.pair.initiate(t.localID, t.myPeerID, peerID, bundle, rk)
 		if ierr == nil {
 			pkt := make([]byte, e2eePeerIDLen+1+len(initBody))
 			copy(pkt[:e2eePeerIDLen], peerID[:])
-			pkt[e2eePeerIDLen] = pairSubInit
+			if rk != nil {
+				pkt[e2eePeerIDLen] = pairSubInitRK
+			} else {
+				pkt[e2eePeerIDLen] = pairSubInit
+			}
 			copy(pkt[e2eePeerIDLen+1:], initBody)
 			frames = append(frames, outFrame{ft: relayFramePairHS, body: pkt})
 		}
@@ -499,7 +636,7 @@ func (t *ircTUI) HandlePeerLeave(body []byte) {
 	t.mu.Lock()
 	p := t.peers[peerID]
 	if p != nil {
-		wasVerified := p.pair.verified
+		wasVerified := p.pair.canChannel()
 		label := p.displayNick
 		if label == "" {
 			label = p.shortID
@@ -545,30 +682,36 @@ func (t *ircTUI) HandlePairHS(body []byte) {
 	t.mu.Lock()
 	p := t.peers[srcID]
 	if p != nil {
+		rk := t.roomKeyPtr()
+		wantInit, wantAck, wantConfirm := pairSubInit, pairSubAck, pairSubConfirm
+		if rk != nil {
+			wantInit, wantAck, wantConfirm = pairSubInitRK, pairSubAckRK, pairSubConfirmRK
+		}
+		// Fail-closed no-downgrade: accept ONLY the sub-types matching our active mode.
 		switch sub {
-		case pairSubInit:
+		case wantInit:
 			if p.pair.state == pairStateNone && bytes.Compare(srcID[:], t.myPeerID[:]) > 0 {
-				ackBody, err := p.pair.respond(t.localID, t.myPeerID, srcID, p.pair.peerBundle, payload)
+				ackBody, err := p.pair.respond(t.localID, t.myPeerID, srcID, p.pair.peerBundle, payload, rk)
 				if err == nil {
 					pkt := make([]byte, e2eePeerIDLen+1+len(ackBody))
 					copy(pkt[:e2eePeerIDLen], srcID[:])
-					pkt[e2eePeerIDLen] = pairSubAck
+					pkt[e2eePeerIDLen] = wantAck
 					copy(pkt[e2eePeerIDLen+1:], ackBody)
 					frames = append(frames, outFrame{ft: relayFramePairHS, body: pkt})
 				}
 			}
-		case pairSubAck:
-			confirmBody, err := p.pair.finishAck(payload)
+		case wantAck:
+			confirmBody, err := p.pair.finishAck(payload, rk)
 			if err == nil {
 				pkt := make([]byte, e2eePeerIDLen+1+len(confirmBody))
 				copy(pkt[:e2eePeerIDLen], srcID[:])
-				pkt[e2eePeerIDLen] = pairSubConfirm
+				pkt[e2eePeerIDLen] = wantConfirm
 				copy(pkt[e2eePeerIDLen+1:], confirmBody)
 				frames = append(frames, outFrame{ft: relayFramePairHS, body: pkt})
 				frames = append(frames, t.onPairReadyLocked(p)...)
 			}
-		case pairSubConfirm:
-			if err := p.pair.finishConfirm(payload); err == nil {
+		case wantConfirm:
+			if err := p.pair.finishConfirm(payload, rk); err == nil {
 				frames = append(frames, t.onPairReadyLocked(p)...)
 			}
 		}
@@ -590,7 +733,7 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 	t.mu.Lock()
 	p := t.peers[srcID]
 	// HARD VERIFICATION GATE: drop any PAIR_MSG from an unverified peer.
-	if p == nil || !p.pair.verified {
+	if p == nil || !p.pair.canChannel() {
 		t.mu.Unlock()
 		return
 	}
@@ -612,13 +755,13 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 				low := strings.ToLower(nick)
 				if prevKey, seen := t.seenNickKeys[low]; seen && prevKey != p.pair.peerBundle.idPub {
 					t.appendTabMsgLocked(0, time.Now().Unix(), "*",
-						fmt.Sprintf("WARNING: verified peer %s claims nick %s previously held by a different key", p.shortID, nick))
-				} else if !seen && len(t.seenNickKeys) < 64 {
+						fmt.Sprintf("WARNING: peer %s claims nick %s previously held by a different key", p.shortID, nick))
+				} else if !seen && len(t.seenNickKeys) < 128 {
 					t.seenNickKeys[low] = p.pair.peerBundle.idPub
 				}
 				disp := nick
 				for _, other := range t.peers {
-					if other != p && other.pair.verified && strings.EqualFold(other.nick, nick) {
+					if other != p && other.pair.canChannel() && strings.EqualFold(other.nick, nick) {
 						disp = nick + p.shortID
 						break
 					}
@@ -631,7 +774,11 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 					t.tabs[dmIdx].name = disp
 				}
 				if first {
-					t.appendTabMsgLocked(0, time.Now().Unix(), "*", fmt.Sprintf("peer %s is %s", p.shortID, disp))
+					if p.pair.idVerified {
+						t.appendTabMsgLocked(0, time.Now().Unix(), "*", fmt.Sprintf("peer %s is %s", p.shortID, disp))
+					} else {
+						t.appendTabMsgLocked(0, time.Now().Unix(), "*", fmt.Sprintf("peer %s is %s [ROOM MEMBER]", p.shortID, disp))
+					}
 				}
 				if t.active {
 					t.redrawBarsLocked()
@@ -670,7 +817,7 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 			nlen := int(data[e2eeChanIDLen+44])
 			if startSeq > 0 && startSeq < math.MaxUint64 && nlen >= 2 && nlen <= maxChannelBytes && e2eeChanIDLen+45+nlen == len(data) {
 				cname := string(data[e2eeChanIDLen+45:])
-				if validChannelName(cname) && computeChannelID(cname) == cid && t.findChanTabLocked(cid) >= 0 {
+				if validChannelName(cname) && t.channelID(cname) == cid && t.findChanTabLocked(cid) >= 0 {
 					sc := p.senderKeys[cid]
 					if sc == nil {
 						sc = &senderChain{}
@@ -688,6 +835,10 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 		}
 
 	case innerDMOffer:
+		// STRICT DM GATE: require full identity verification (idVerified), NOT merely [ROOM MEMBER].
+		if !p.pair.canDM() {
+			break
+		}
 		if p.dmState == dmStateOutgoing {
 			// Simultaneous /dm: both verified peers already explicitly consented.
 			p.dmState = dmStateActive
@@ -726,6 +877,9 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 		}
 
 	case innerDMAccept:
+		if !p.pair.canDM() {
+			break
+		}
 		if p.dmState == dmStateOutgoing {
 			p.dmState = dmStateActive
 			label := p.displayNick
@@ -743,6 +897,9 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 		}
 
 	case innerDMDecline:
+		if !p.pair.canDM() {
+			break
+		}
 		if p.dmState == dmStateOutgoing {
 			p.dmState = dmStateNone
 			label := p.displayNick
@@ -761,8 +918,8 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 		}
 
 	case innerDMText:
-		// HARD SEPARATE CONSENT + VERIFICATION GATE:
-		if !p.pair.verified || p.dmState != dmStateActive {
+		// HARD SEPARATE CONSENT + FULL IDENTITY VERIFICATION GATE:
+		if !p.pair.canDM() || p.dmState != dmStateActive {
 			break
 		}
 		clean := sanitizeDisplayText(string(data), relayRoomMaxMsg)
@@ -780,6 +937,9 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 		}
 
 	case innerDMClose:
+		if !p.pair.canDM() {
+			break
+		}
 		p.dmState = dmStateNone
 		label := p.displayNick
 		if label == "" {
@@ -813,7 +973,7 @@ func (t *ircTUI) HandleChanPeerJoin(body []byte) {
 		if len(p.channels) < relayRoomMaxChannels || p.channels[cid] {
 			p.channels[cid] = true
 		}
-		if idx := t.findChanTabLocked(cid); idx >= 0 && p.pair.verified {
+		if idx := t.findChanTabLocked(cid); idx >= 0 && p.pair.canChannel() {
 			if f, ok := t.buildSenderKeyFrameLocked(p, &t.tabs[idx]); ok {
 				frames = append(frames, f)
 			}
@@ -842,7 +1002,7 @@ func (t *ircTUI) HandleChanPeerPart(body []byte) {
 			sc.Clear()
 			delete(p.senderKeys, cid)
 		}
-		if wasIn && p.pair.verified {
+		if wasIn && p.pair.canChannel() {
 			if idx := t.findChanTabLocked(cid); idx >= 0 {
 				t.tabs[idx].needRotate = true
 			}
@@ -868,7 +1028,7 @@ func (t *ircTUI) HandleChanMsg(body []byte) {
 	defer t.mu.Unlock()
 	p := t.peers[srcID]
 	// HARD VERIFICATION GATE: drop channel messages from unverified peers.
-	if p == nil || !p.pair.verified {
+	if p == nil || !p.pair.canChannel() {
 		return
 	}
 	idx := t.findChanTabLocked(cid)
@@ -910,7 +1070,7 @@ func (t *ircTUI) findPeerByRefLocked(ref string) *roomPeer {
 		return nil
 	}
 	for _, p := range t.peers {
-		if p.pair.verified && (strings.EqualFold(p.displayNick, ref) || strings.EqualFold(p.nick, ref)) {
+		if p.pair.canChannel() && (strings.EqualFold(p.displayNick, ref) || strings.EqualFold(p.nick, ref)) {
 			return p
 		}
 	}
@@ -979,7 +1139,7 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 			items := make([]item, 0, len(t.peers)+1)
 			items = append(items, item{sortKey: "0", line: fmt.Sprintf("%s (%s, you)", t.nick, formatPeerIDShort(t.myPeerID))})
 			for _, p := range t.peers {
-				if p.pair.verified {
+				if p.pair.idVerified {
 					name := p.displayNick
 					if name == "" {
 						name = "(syncing nick)"
@@ -988,29 +1148,101 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 						sortKey: "1" + strings.ToLower(name),
 						line:    fmt.Sprintf("%s (%s) [VERIFIED]", name, p.shortID),
 					})
+				} else if p.pair.roomVerified {
+					name := p.displayNick
+					if name == "" {
+						name = "(syncing nick)"
+					}
+					items = append(items, item{
+						sortKey: "2" + strings.ToLower(name),
+						line:    fmt.Sprintf("%s (%s) [ROOM MEMBER | SAS %s]", name, p.shortID, formatSASCode(p.pair.sas)),
+					})
 				} else {
 					sas := "(handshaking)"
 					if p.pair.state == pairStateReady {
 						sas = "SAS " + formatSASCode(p.pair.sas)
 					}
 					items = append(items, item{
-						sortKey: "2" + p.shortID,
+						sortKey: "3" + p.shortID,
 						line:    fmt.Sprintf("%s [UNVERIFIED: %s]", p.shortID, sas),
 					})
 				}
 			}
 			t.mu.Unlock()
 			sort.Slice(items, func(i, j int) bool { return items[i].sortKey < items[j].sortKey })
-			parts := make([]string, len(items))
+			var line strings.Builder
+			fmt.Fprintf(&line, "peers (%d): ", len(items))
+			firstInChunk := true
 			for i := range items {
-				parts[i] = items[i].line
+				sep := ""
+				if !firstInChunk {
+					sep = " | "
+				}
+				if !firstInChunk && line.Len()+len(sep)+len(items[i].line) > 900 {
+					t.PrintSys(line.String())
+					line.Reset()
+					line.WriteString("peers (cont): ")
+					sep = ""
+				}
+				line.WriteString(sep)
+				line.WriteString(items[i].line)
+				firstInChunk = false
 			}
-			t.PrintSys(fmt.Sprintf("peers (%d): %s", len(items), strings.Join(parts, " | ")))
+			if line.Len() > 0 {
+				t.PrintSys(line.String())
+			}
+			return nil
+
+		case "/sas":
+			if len(fields) < 2 {
+				t.PrintSys("usage: /sas <nick|#peer_id>")
+				return nil
+			}
+			t.mu.Lock()
+			p := t.findPeerByRefLocked(fields[1])
+			if p == nil {
+				t.mu.Unlock()
+				t.PrintSys("unknown peer " + fields[1] + " (use /users to list peers)")
+				return nil
+			}
+			if p.pair.state != pairStateReady {
+				t.mu.Unlock()
+				t.PrintSys("peer handshake not yet complete")
+				return nil
+			}
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			status := "UNVERIFIED"
+			if p.pair.idVerified {
+				status = "VERIFIED"
+			} else if p.pair.roomVerified {
+				status = "ROOM MEMBER"
+			}
+			sasStr := formatSASCode(p.pair.sas)
+			sid := p.shortID
+			t.mu.Unlock()
+			t.PrintSys(fmt.Sprintf("%s (%s) [%s] | SAS %s", label, sid, status, sasStr))
+			return nil
+
+		case "/invite":
+			t.mu.Lock()
+			var out string
+			if t.hasRoomKey && len(t.shareInvite) > 0 {
+				out = "Share room invite: " + string(t.shareInvite)
+			} else if len(t.bareInvite) > 0 {
+				out = "Room invite (manual /verify mode): " + string(t.bareInvite)
+			} else {
+				out = "no room invite available"
+			}
+			t.mu.Unlock()
+			t.PrintSys(out)
 			return nil
 
 		case "/verify":
 			if len(fields) < 3 {
-				t.PrintSys("usage: /verify <#peer_id> <XXXX-XXXX-XXXX-XXXX>")
+				t.PrintSys("usage: /verify <#peer_id|nick> <XXXX-XXXX-XXXX-XXXX>")
 				return nil
 			}
 			ref := fields[1]
@@ -1028,14 +1260,18 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 				t.PrintSys("peer handshake not yet complete")
 				return nil
 			}
-			if p.pair.verified {
+			if p.pair.idVerified {
 				t.mu.Unlock()
 				t.PrintSys("peer " + p.shortID + " is already verified")
 				return nil
 			}
 			if !verifySASInput(p.pair.sas, code) {
+				remStatus := "UNVERIFIED"
+				if p.pair.roomVerified {
+					remStatus = "ROOM MEMBER"
+				}
 				t.mu.Unlock()
-				t.PrintSys("verification FAILED: code does not match transcript SAS (peer remains UNVERIFIED)")
+				t.PrintSys("verification FAILED: code does not match transcript SAS (peer remains " + remStatus + ")")
 				return nil
 			}
 			frames = t.markPeerVerifiedLocked(p, "out-of-band SAS")
@@ -1059,9 +1295,19 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 				t.PrintSys("peer not found or not verified (verify first with /verify <#id> <SAS>)")
 				return nil
 			}
-			if !p.pair.verified {
+			if !p.pair.canDM() {
+				label := p.displayNick
+				if label == "" {
+					label = p.shortID
+				}
+				sid := p.shortID
+				isRM := p.pair.roomVerified
 				t.mu.Unlock()
-				t.PrintSys("blocked: peer " + p.shortID + " is UNVERIFIED — run /verify first")
+				if isRM {
+					t.PrintSys(fmt.Sprintf("blocked: peer %s (%s) is [ROOM MEMBER] — verify first with /verify %s <SAS> to enable /dm", label, sid, sid))
+				} else {
+					t.PrintSys("blocked: peer " + sid + " is UNVERIFIED — verify first with /verify")
+				}
 				return nil
 			}
 			label := p.displayNick
@@ -1101,13 +1347,13 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 				p = t.findPeerByRefLocked(ref)
 			} else {
 				for _, cand := range t.peers {
-					if cand.pair.verified && cand.dmState == dmStateIncoming {
+					if cand.pair.canDM() && cand.dmState == dmStateIncoming {
 						p = cand
 						break
 					}
 				}
 			}
-			if p == nil || !p.pair.verified || p.dmState != dmStateIncoming {
+			if p == nil || !p.pair.canDM() || p.dmState != dmStateIncoming {
 				t.mu.Unlock()
 				t.PrintSys("no pending DM consent request from a verified peer")
 				return nil
@@ -1140,13 +1386,13 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 				p = t.findPeerByRefLocked(ref)
 			} else {
 				for _, cand := range t.peers {
-					if cand.pair.verified && cand.dmState == dmStateIncoming {
+					if cand.pair.canDM() && cand.dmState == dmStateIncoming {
 						p = cand
 						break
 					}
 				}
 			}
-			if p == nil || !p.pair.verified || p.dmState != dmStateIncoming {
+			if p == nil || !p.pair.canDM() || p.dmState != dmStateIncoming {
 				t.mu.Unlock()
 				t.PrintSys("no pending DM request to decline")
 				return nil
@@ -1185,7 +1431,7 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 				return t.partChannel(name)
 			}
 			var frames []outFrame
-			if p := t.peers[tab.peerID]; p != nil && p.pair.verified && p.dmState != dmStateNone {
+			if p := t.peers[tab.peerID]; p != nil && p.pair.canDM() && p.dmState != dmStateNone {
 				p.dmState = dmStateNone
 				if f, ok := t.encodePairMsgLocked(p, []byte{innerDMClose}); ok {
 					frames = append(frames, f)
@@ -1261,7 +1507,7 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 			return nil
 
 		case "/help":
-			t.PrintSys("commands: /join <#chan>, /part [#chan], /channels, /users, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down")
+			t.PrintSys("commands: /join <#chan>, /part [#chan], /channels, /users, /sas <peer>, /invite, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down")
 			return nil
 
 		default:
@@ -1278,6 +1524,11 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 
 	var frames []outFrame
 	t.mu.Lock()
+	if t.disconnected {
+		t.mu.Unlock()
+		t.PrintSys("offline — waiting to reconnect (Ctrl-C to quit)")
+		return nil
+	}
 	tab := &t.tabs[t.curTab]
 	if !tab.isDM {
 		if tab.needRotate {
@@ -1307,10 +1558,10 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 		t.PrintSys("peer is offline (use /close)")
 		return nil
 	}
-	// HARD GATE: require BOTH independent verification AND explicit DM consent.
-	if !p.pair.verified {
+	// HARD GATE: require BOTH independent identity verification AND explicit DM consent.
+	if !p.pair.canDM() {
 		t.mu.Unlock()
-		t.PrintSys("blocked: peer is UNVERIFIED — verify first with /verify")
+		t.PrintSys("blocked: peer is not identity-verified — verify first with /verify")
 		return nil
 	}
 	if p.dmState == dmStateOutgoing {
@@ -1345,7 +1596,7 @@ func (t *ircTUI) partChannel(name string) error {
 	t.mu.Lock()
 	idx := t.curTab
 	if name != "" {
-		idx = t.findChanTabLocked(computeChannelID(name))
+		idx = t.findChanTabLocked(t.channelID(name))
 	}
 	if idx <= 0 || !t.tabs[idx].used || t.tabs[idx].isDM {
 		t.mu.Unlock()
@@ -1547,7 +1798,9 @@ func (t *ircTUI) appendStatusBarLocked(b *bytes.Buffer) {
 	}
 
 	mode := " DERP "
-	if t.isP2P {
+	if t.disconnected {
+		mode = " OFFLINE "
+	} else if t.isP2P {
 		mode = " P2P "
 	}
 	if used+1+len(mode) <= maxc {
@@ -1556,7 +1809,9 @@ func (t *ircTUI) appendStatusBarLocked(b *bytes.Buffer) {
 		}
 		b.WriteString(sep)
 		if t.useColor {
-			if t.isP2P {
+			if t.disconnected {
+				b.WriteString("\033[1;31m")
+			} else if t.isP2P {
 				b.WriteString("\033[1;32m")
 			} else {
 				b.WriteString("\033[33m")

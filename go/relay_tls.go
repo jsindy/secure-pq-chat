@@ -20,24 +20,60 @@ func relayTLSBase() *tls.Config {
 }
 
 func newRelayTLSHost(now time.Time) (*tls.Config, [32]byte, error) {
-	var pin [32]byte
+	cfg, pin, seed, _, err := newRelayTLSHostWithState(now)
+	zeroBytes(seed[:])
+	return cfg, pin, err
+}
+
+func newRelayTLSHostWithState(now time.Time) (*tls.Config, [32]byte, [32]byte, []byte, error) {
+	var pin, seed [32]byte
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, pin, err
+		return nil, pin, seed, nil, err
 	}
+	copy(seed[:], priv.Seed())
 	serial, e := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if e != nil || serial.Sign() == 0 {
-		return nil, pin, errors.New("could not generate certificate serial")
+		zeroBytes(priv)
+		zeroBytes(seed[:])
+		return nil, pin, seed, nil, errors.New("could not generate certificate serial")
 	}
 	leaf := &x509.Certificate{SerialNumber: serial, NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(7 * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
 	der, e := x509.CreateCertificate(rand.Reader, leaf, leaf, pub, priv)
 	if e != nil {
-		return nil, pin, e
+		zeroBytes(priv)
+		zeroBytes(seed[:])
+		return nil, pin, seed, nil, e
 	}
 	pin = sha256.Sum256(der)
+	derCopy := append([]byte(nil), der...)
 	cfg := relayTLSBase()
-	cfg.Certificates = []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}
+	cfg.Certificates = []tls.Certificate{{Certificate: [][]byte{derCopy}, PrivateKey: priv}}
+	return cfg, pin, seed, der, nil
+}
+
+func loadRelayTLSHost(seed [32]byte, certDER []byte, now time.Time) (*tls.Config, [32]byte, error) {
+	var pin [32]byte
+	var zero [32]byte
+	if subtle.ConstantTimeCompare(seed[:], zero[:]) == 1 || len(certDER) == 0 || len(certDER) > 4096 {
+		return nil, pin, errors.New("invalid saved host TLS credentials")
+	}
+	leaf, err := x509.ParseCertificate(certDER)
+	if err != nil || leaf.PublicKeyAlgorithm != x509.Ed25519 || leaf.IsCA ||
+		now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return nil, pin, errors.New("saved host certificate is invalid or expired")
+	}
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	leafPub, ok := leaf.PublicKey.(ed25519.PublicKey)
+	if !ok || subtle.ConstantTimeCompare(leafPub, priv.Public().(ed25519.PublicKey)) != 1 {
+		zeroBytes(priv)
+		return nil, pin, errors.New("saved host TLS key does not match certificate")
+	}
+	pin = sha256.Sum256(certDER)
+	derCopy := append([]byte(nil), certDER...)
+	cfg := relayTLSBase()
+	cfg.Certificates = []tls.Certificate{{Certificate: [][]byte{derCopy}, PrivateKey: priv}}
 	return cfg, pin, nil
 }
 

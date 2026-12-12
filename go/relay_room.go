@@ -22,15 +22,15 @@ const (
 	relayRoomMaxPayload     = 2048
 	relayRoomMaxMsg         = 1024
 	relayRoomMaxPass        = 256
-	relayRoomMaxClients     = 16
+	relayRoomMaxClients     = 32
 	relayRoomMaxChannels    = 16
-	relayRoomRateLimitPerS  = 256
+	relayRoomRateLimitPerS  = 512
 
-	relayRoomOutQueueFrames = 192
-	relayRoomOutQueueBytes  = 262144
+	relayRoomOutQueueFrames = 512
+	relayRoomOutQueueBytes  = 524288
 
 	relayRoomAuthTimeout        = 5 * time.Second
-	relayRoomIOTimeout          = 5 * time.Second
+	relayRoomIOTimeout          = 10 * time.Second
 	relayRoomErrFlushTime       = 250 * time.Millisecond
 	relayRoomEOFFlushGrace      = 250 * time.Millisecond
 	relayRoomAuthFailWindow    = time.Minute
@@ -620,47 +620,18 @@ func (r *relayRoom) handlePeerFrame(cl *relayRoomClient, ft byte, body []byte, p
 	}
 }
 
-// runRelayRoomClientWithP2P authenticates with the blind host and runs the
-// multi-channel E2EE & verified DM client strictly in memory.
-func runRelayRoomClientWithP2P(
-	ctx context.Context,
-	c net.Conn,
-	nick string,
-	password []byte,
-	localID *localIdentity,
-	trustedPeers [][32]byte,
-	in io.Reader,
-	out io.Writer,
-	p2p *relayP2PLink,
-	hostKey [32]byte,
-) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if c == nil || localID == nil {
-		return errors.New("nil connection or identity")
-	}
-	defer c.Close()
-	if out == nil {
-		out = io.Discard
-	}
-	if !validNick([]byte(nick)) {
-		return errors.New("invalid nick")
-	}
-	if len(password) < minJoinPasswordBytes || len(password) > relayRoomMaxPass {
-		return errors.New("invalid password length")
-	}
+var errRelayServerError = errors.New("server error")
 
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = c.Close()
-		case <-done:
-		}
-	}()
+type relayClientConn struct {
+	conn    net.Conn
+	p2p     *relayP2PLink
+	cleanup func()
+}
 
+type relayClientDialer func(ctx context.Context) (*relayClientConn, error)
+
+func authenticateRelayClient(ctx context.Context, c net.Conn, password []byte, localID *localIdentity) ([e2eePeerIDLen]byte, bool, error) {
+	var myPeerID [e2eePeerIDLen]byte
 	// Send 'A' AUTH frame: pass_len(2) || password || prekey_bundle(1312) — NO nickname!
 	bundle := localID.EncodePrekeyBundle()
 	authBody := make([]byte, 2+len(password)+len(bundle))
@@ -673,38 +644,110 @@ func runRelayRoomClientWithP2P(
 	zeroBytes(authFrame)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return myPeerID, false, ctx.Err()
 		}
-		return errors.New("authentication failed")
+		return myPeerID, false, errors.New("authentication failed")
 	}
 
 	ft, payload, err := readRelayFrame(c, time.Now().Add(relayRoomAuthTimeout), 0)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return myPeerID, false, ctx.Err()
 		}
-		return errors.New("authentication failed")
+		return myPeerID, false, errors.New("authentication failed")
 	}
-	if ft == relayFrameError || ft != relayFrameAuthOK || len(payload) != e2eePeerIDLen {
-		return errors.New("authentication failed")
+	if ft == relayFrameError {
+		return myPeerID, true, errors.New("authentication failed")
 	}
-	var myPeerID [e2eePeerIDLen]byte
+	if ft != relayFrameAuthOK || len(payload) != e2eePeerIDLen {
+		return myPeerID, false, errors.New("authentication failed")
+	}
 	copy(myPeerID[:], payload)
+	return myPeerID, false, nil
+}
 
-	var writeMu sync.Mutex
-	writeFrame := func(frameType byte, body []byte) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		return relayRoomWriteAll(c, encodeRelayFrame(frameType, body), relayRoomIOTimeout)
+// runRelayRoomClientWithP2P authenticates with the blind host and runs the
+// multi-channel E2EE & verified DM client with automatic reconnection.
+func runRelayRoomClientWithP2P(
+	ctx context.Context,
+	initial *relayClientConn,
+	dialer relayClientDialer,
+	inviteExpires uint64,
+	nick string,
+	password []byte,
+	localID *localIdentity,
+	trustedPeers [][32]byte,
+	roomKey *[relayRoomKeyBytes]byte,
+	bareInvite []byte,
+	generatedRoomKey bool,
+	onAuthed func(),
+	in io.Reader,
+	out io.Writer,
+	hostKey [32]byte,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if initial == nil || initial.conn == nil || localID == nil {
+		return errors.New("nil connection or identity")
+	}
+	if out == nil {
+		out = io.Discard
+	}
+	if !validNick([]byte(nick)) {
+		return errors.New("invalid nick")
+	}
+	if len(password) < minJoinPasswordBytes || len(password) > relayRoomMaxPass {
+		return errors.New("invalid password length")
 	}
 
-	ui := newClientUI(in, out, nick, myPeerID, localID, trustedPeers, writeFrame)
+	cur := initial
+	closeCur := func() {
+		if cur == nil {
+			return
+		}
+		if cur.p2p != nil {
+			cur.p2p.SetOnStatus(nil)
+			cur.p2p.SetOnLocalCands(nil)
+		}
+		if cur.conn != nil {
+			_ = cur.conn.Close()
+		}
+		if cur.cleanup != nil {
+			cur.cleanup()
+		}
+		cur = nil
+	}
+	defer closeCur()
+
+	myPeerID, _, err := authenticateRelayClient(ctx, cur.conn, password, localID)
+	if err != nil {
+		return err
+	}
+	if onAuthed != nil {
+		onAuthed()
+	}
+
+	makeWriteFrame := func(conn net.Conn) func(byte, []byte) error {
+		var writeMu sync.Mutex
+		return func(frameType byte, body []byte) error {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			return relayRoomWriteAll(conn, encodeRelayFrame(frameType, body), relayRoomIOTimeout)
+		}
+	}
+
+	writeFrame := makeWriteFrame(cur.conn)
+	ui := newClientUI(in, out, nick, myPeerID, localID, trustedPeers, roomKey, bareInvite, writeFrame)
 	defer ui.Close()
 
-	if p2p != nil && hostKey != [32]byte{} {
-		if tc, ok := c.(*tls.Conn); ok {
+	setupP2P := func(rc *relayClientConn, wf func(byte, []byte) error) {
+		if rc == nil || rc.p2p == nil || hostKey == [32]byte{} {
+			return
+		}
+		if tc, ok := rc.conn.(*tls.Conn); ok {
 			if p2pKey, kerr := exportRelayP2PKey(tc); kerr == nil {
-				p2p.SetOnStatus(func(_ [32]byte, isP2P bool) {
+				rc.p2p.SetOnStatus(func(_ [32]byte, isP2P bool) {
 					if ui.IsTTY() {
 						ui.SetTransport(isP2P)
 					} else if isP2P {
@@ -713,126 +756,209 @@ func runRelayRoomClientWithP2P(
 						fmt.Fprintln(os.Stderr, "transport: DERP (fallback)")
 					}
 				})
-				p2p.SetOnLocalCands(func(candPayload []byte) {
-					_ = writeFrame(relayFrameP2PCand, candPayload)
+				rc.p2p.SetOnLocalCands(func(candPayload []byte) {
+					_ = wf(relayFrameP2PCand, candPayload)
 				})
-				defer func() {
-					p2p.SetOnStatus(nil)
-					p2p.SetOnLocalCands(nil)
-				}()
-				p2p.EnablePeer(hostKey, p2pKey)
+				rc.p2p.EnablePeer(hostKey, p2pKey)
 				zeroBytes(p2pKey[:])
-				if cands := p2p.BuildLocalCands(); len(cands) > 0 {
-					_ = writeFrame(relayFrameP2PCand, cands)
+				if cands := rc.p2p.BuildLocalCands(); len(cands) > 0 {
+					_ = wf(relayFrameP2PCand, cands)
 				}
 			}
 		}
 	}
 
+	setupP2P(cur, writeFrame)
 	if err := ui.JoinChannel("#general"); err != nil {
 		return err
 	}
 	if ui.IsTTY() {
-		ui.PrintSysTab(0, fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)", nick, formatPeerIDShort(myPeerID)))
+		if roomKey != nil {
+			ui.PrintSysTab(0, fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE [room-key mode] (type /invite or /help)", nick, formatPeerIDShort(myPeerID)))
+		} else {
+			ui.PrintSysTab(0, fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)", nick, formatPeerIDShort(myPeerID)))
+		}
+	}
+	if generatedRoomKey {
+		if share := ui.ShareInvite(); share != "" {
+			ui.PrintSysTab(0, "Share room invite: "+share)
+		}
 	}
 
-	remoteDone := make(chan error, 1)
-	go func() {
-		for {
-			frameType, body, readErr := readRelayFrame(c, time.Time{}, relayRoomIOTimeout)
-			if readErr != nil {
-				if errors.Is(readErr, io.EOF) {
-					remoteDone <- nil
+	var inputDone chan error
+	if in != nil {
+		inputDone = make(chan error, 1)
+		go func() {
+			onLine := func(line []byte) error {
+				return ui.SubmitLine(line)
+			}
+			if ui.IsTTY() {
+				inputDone <- ui.ReadInput(in, onLine)
+			} else {
+				inputDone <- readRelayClientInput(in, onLine)
+			}
+		}()
+	}
+
+	for {
+		activeConn := cur.conn
+		activeP2P := cur.p2p
+		connDone := make(chan struct{})
+		go func(conn net.Conn) {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+			case <-connDone:
+			}
+		}(activeConn)
+
+		remoteDone := make(chan error, 1)
+		go func(conn net.Conn, p2pLink *relayP2PLink) {
+			for {
+				frameType, body, readErr := readRelayFrame(conn, time.Time{}, relayRoomIOTimeout)
+				if readErr != nil {
+					if errors.Is(readErr, io.EOF) {
+						remoteDone <- nil
+						return
+					}
+					remoteDone <- readErr
 					return
 				}
-				remoteDone <- readErr
-				return
-			}
-			switch frameType {
-			case relayFrameP2PCand:
-				if p2p != nil && hostKey != [32]byte{} {
-					p2p.AddPeerCands(hostKey, body)
+				switch frameType {
+				case relayFrameP2PCand:
+					if p2pLink != nil && hostKey != [32]byte{} {
+						p2pLink.AddPeerCands(hostKey, body)
+					}
+				case relayFramePeerJoin:
+					ui.HandlePeerJoin(body)
+				case relayFramePeerPart:
+					ui.HandlePeerLeave(body)
+				case relayFramePairHS:
+					ui.HandlePairHS(body)
+				case relayFramePairMsg:
+					ui.HandlePairMsg(body)
+				case relayFrameChanJoin:
+					ui.HandleChanPeerJoin(body)
+				case relayFrameChanPart:
+					ui.HandleChanPeerPart(body)
+				case relayFrameChanMsg:
+					ui.HandleChanMsg(body)
+				case relayFrameError:
+					remoteDone <- errRelayServerError
+					return
+				default:
+					remoteDone <- errors.New("unexpected frame type")
+					return
 				}
-			case relayFramePeerJoin:
-				ui.HandlePeerJoin(body)
-			case relayFramePeerPart:
-				ui.HandlePeerLeave(body)
-			case relayFramePairHS:
-				ui.HandlePairHS(body)
-			case relayFramePairMsg:
-				ui.HandlePairMsg(body)
-			case relayFrameChanJoin:
-				ui.HandleChanPeerJoin(body)
-			case relayFrameChanPart:
-				ui.HandleChanPeerPart(body)
-			case relayFrameChanMsg:
-				ui.HandleChanMsg(body)
-			case relayFrameError:
-				remoteDone <- errors.New("server error")
-				return
-			default:
-				remoteDone <- errors.New("unexpected frame type")
-				return
+				zeroBytes(body)
 			}
-			zeroBytes(body)
-		}
-	}()
+		}(activeConn, activeP2P)
 
-	if in == nil {
+		var remErr error
+		var disconnected bool
 		select {
 		case <-ctx.Done():
-			_ = c.Close()
+			_ = activeConn.Close()
 			<-remoteDone
+			close(connDone)
 			return nil
-		case err := <-remoteDone:
-			return err
-		}
-	}
-
-	inputDone := make(chan error, 1)
-	go func() {
-		onLine := func(line []byte) error {
-			return ui.SubmitLine(line)
-		}
-		if ui.IsTTY() {
-			inputDone <- ui.ReadInput(in, onLine)
-		} else {
-			inputDone <- readRelayClientInput(in, onLine)
-		}
-	}()
-
-	select {
-	case <-ctx.Done():
-		_ = c.Close()
-		<-remoteDone
-		return nil
-	case err := <-remoteDone:
-		_ = c.Close()
-		return err
-	case inErr := <-inputDone:
-		if errors.Is(inErr, errTUIInt) {
-			_ = c.Close()
+		case inErr := <-inputDone:
+			if errors.Is(inErr, errTUIInt) {
+				_ = activeConn.Close()
+				<-remoteDone
+				close(connDone)
+				return nil
+			}
+			if inErr != nil {
+				_ = activeConn.Close()
+				<-remoteDone
+				close(connDone)
+				return inErr
+			}
+			timer := time.NewTimer(relayRoomEOFFlushGrace)
+			select {
+			case <-timer.C:
+			case err := <-remoteDone:
+				timer.Stop()
+				close(connDone)
+				return err
+			case <-ctx.Done():
+				timer.Stop()
+			}
+			_ = activeConn.Close()
 			<-remoteDone
+			close(connDone)
+			return nil
+		case remErr = <-remoteDone:
+			close(connDone)
+			disconnected = true
+		}
+
+		if !disconnected {
 			return nil
 		}
-		if inErr != nil {
-			_ = c.Close()
-			<-remoteDone
-			return inErr
+		closeCur()
+		if errors.Is(remErr, errRelayServerError) || dialer == nil || ctx.Err() != nil {
+			return remErr
 		}
-		timer := time.NewTimer(relayRoomEOFFlushGrace)
-		select {
-		case <-timer.C:
-		case err := <-remoteDone:
-			timer.Stop()
-			_ = c.Close()
-			return err
-		case <-ctx.Done():
-			timer.Stop()
+		if inviteExpires > 0 && time.Now().Unix() >= int64(inviteExpires) {
+			ui.PrintSysTab(0, "invite expired — disconnecting")
+			return nil
 		}
-		_ = c.Close()
-		<-remoteDone
-		return nil
+
+		ui.OnDisconnect()
+
+		// Automatic reconnect with exponential backoff (500ms -> 1s -> 2s -> 4s -> 8s -> 15s).
+		delay := 500 * time.Millisecond
+		for {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case inErr := <-inputDone:
+				timer.Stop()
+				if errors.Is(inErr, errTUIInt) {
+					return nil
+				}
+				return inErr
+			case <-timer.C:
+			}
+			if inviteExpires > 0 && time.Now().Unix() >= int64(inviteExpires) {
+				ui.PrintSysTab(0, "invite expired — disconnecting")
+				return nil
+			}
+			dialCtx, cancelDial := context.WithTimeout(ctx, 10*time.Second)
+			nextRC, derr := dialer(dialCtx)
+			cancelDial()
+			if derr == nil && nextRC != nil {
+				nextPeerID, srvErr, aerr := authenticateRelayClient(ctx, nextRC.conn, password, localID)
+				if aerr == nil {
+					cur = nextRC
+					writeFrame = makeWriteFrame(cur.conn)
+					setupP2P(cur, writeFrame)
+					if rerr := ui.OnReconnect(nextPeerID, writeFrame); rerr == nil {
+						break
+					}
+					closeCur()
+				} else {
+					if nextRC.conn != nil {
+						_ = nextRC.conn.Close()
+					}
+					if nextRC.cleanup != nil {
+						nextRC.cleanup()
+					}
+					if srvErr {
+						ui.PrintSysTab(0, "reconnection rejected by host (authentication failed)")
+						return errors.New("reconnection rejected by host")
+					}
+				}
+			}
+			delay *= 2
+			if delay > 15*time.Second {
+				delay = 15 * time.Second
+			}
+		}
 	}
 }
 

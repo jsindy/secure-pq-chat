@@ -28,17 +28,22 @@ const (
 	e2eeMLKEMCTLen      = 1088
 	e2eePairNonceLen    = 32
 	e2eePrekeyBundleLen = e2eeEd25519PubLen + e2eeX25519PubLen + e2eeMLKEMEKLen + e2eeEd25519SigLen // 1312
-	e2eePairInitLen     = e2eeX25519PubLen + e2eeMLKEMCTLen + e2eePairNonceLen + e2eeEd25519SigLen   // 1216
-	e2eePairAckLen      = e2eePairNonceLen + e2eeEd25519SigLen                                       // 96
-	e2eePairConfirmLen  = e2eePairNonceLen                                                           // 32
-	e2eeGCMTagLen       = 16
-	e2eeMaxBucket       = 1536
-	e2eeMaxRatchetSkip  = 64
-	e2eeMaxSeenTH       = 1024
+	e2eePairInitLen      = e2eeX25519PubLen + e2eeMLKEMCTLen + e2eePairNonceLen + e2eeEd25519SigLen // 1216
+	e2eePairAckLen       = e2eePairNonceLen + e2eeEd25519SigLen                                     // 96
+	e2eePairAckRKLen     = e2eePairAckLen + 32                                                      // 128
+	e2eePairConfirmLen   = e2eePairNonceLen                                                         // 32
+	e2eePairConfirmRKLen = e2eePairConfirmLen + 32                                                  // 64
+	e2eeGCMTagLen        = 16
+	e2eeMaxBucket        = 1536
+	e2eeMaxRatchetSkip   = 64
+	e2eeMaxSeenTH        = 1024
 
-	pairSubInit    byte = 0x01
-	pairSubAck     byte = 0x02
-	pairSubConfirm byte = 0x03
+	pairSubInit      byte = 0x01
+	pairSubAck       byte = 0x02
+	pairSubConfirm   byte = 0x03
+	pairSubInitRK    byte = 0x11
+	pairSubAckRK     byte = 0x12
+	pairSubConfirmRK byte = 0x13
 
 	innerHello     byte = 0x01
 	innerSyncReq   byte = 0x02
@@ -54,29 +59,50 @@ var (
 	e2eeBuckets     = [...]int{128, 256, 512, 1024, 1536}
 	domPrekey       = []byte("tc4-prekey-v1\x00")
 	domSASCommit    = []byte("tc4-sas-commit\x00")
-	domPairTH       = []byte("tc4-pair-v1\x00")
-	domPairAckTH    = []byte("tc4-pair-ack-v1\x00")
-	domPairInitSig  = []byte("tc4-pair-init-v1\x00")
-	domPairRespSig  = []byte("tc4-pair-resp-v1\x00")
-	domPairI2R      = []byte("tc4-i2r\x01")
-	domPairR2I      = []byte("tc4-r2i\x01")
-	domPairSAS      = []byte("tc4-sas\x01")
-	domRatchetMsg   = []byte("tc4-msg\x01")
-	domRatchetChain = []byte("tc4-chain\x01")
-	domPairMsgAAD   = []byte("tc4-pair-msg\x00")
-	domChanMsgAAD   = []byte("tc4-chan-msg\x00")
-	domChanIDPrefix = []byte("tc4-chan\x00")
+	domPairTH         = []byte("tc4-pair-v1\x00")
+	domPairAckTH      = []byte("tc4-pair-ack-v1\x00")
+	domPairRKTH       = []byte("tc4-pair-rk-v1\x00")
+	domPairRKAckTH    = []byte("tc4-pair-rk-ack-v1\x00")
+	domRoomCtx        = []byte("tc4-room-ctx\x01")
+	domRKAckProof     = []byte("tc4-rk-ack\x01")
+	domRKConfirmProof = []byte("tc4-rk-confirm\x01")
+	domPairInitSig    = []byte("tc4-pair-init-v1\x00")
+	domPairRespSig    = []byte("tc4-pair-resp-v1\x00")
+	domPairI2R        = []byte("tc4-i2r\x01")
+	domPairR2I        = []byte("tc4-r2i\x01")
+	domPairSAS        = []byte("tc4-sas\x01")
+	domRatchetMsg     = []byte("tc4-msg\x01")
+	domRatchetChain   = []byte("tc4-chain\x01")
+	domPairMsgAAD     = []byte("tc4-pair-msg\x00")
+	domChanMsgAAD     = []byte("tc4-chan-msg\x00")
+	domChanIDPrefix   = []byte("tc4-chan\x00")
+	domChanKey        = []byte("tc4-chan-key\x01")
 )
 
-func computeChannelID(name string) [e2eeChanIDLen]byte {
-	h := sha256.New()
-	_, _ = h.Write(domChanIDPrefix)
-	_, _ = h.Write([]byte(strings.ToLower(name)))
+func computeChannelIDWithKey(name string, roomKey *[32]byte) [e2eeChanIDLen]byte {
+	low := strings.ToLower(name)
 	var sum [32]byte
-	h.Sum(sum[:0])
+	if roomKey != nil {
+		chanKey := e2eeHMAC(*roomKey, domChanKey)
+		h := hmac.New(sha256.New, chanKey[:])
+		_, _ = h.Write(domChanIDPrefix)
+		_, _ = h.Write([]byte(low))
+		h.Sum(sum[:0])
+		zeroBytes(chanKey[:])
+	} else {
+		h := sha256.New()
+		_, _ = h.Write(domChanIDPrefix)
+		_, _ = h.Write([]byte(low))
+		h.Sum(sum[:0])
+	}
 	var out [e2eeChanIDLen]byte
 	copy(out[:], sum[:e2eeChanIDLen])
+	zeroBytes(sum[:])
 	return out
+}
+
+func computeChannelID(name string) [e2eeChanIDLen]byte {
+	return computeChannelIDWithKey(name, nil)
 }
 
 func e2eeHMAC(key [32]byte, msg []byte) [32]byte {
@@ -381,9 +407,17 @@ func computePairTranscriptHash(
 	respMLKEMEK [e2eeMLKEMEKLen]byte,
 	mlkemCT [e2eeMLKEMCTLen]byte,
 	commitInit [32]byte,
+	roomKey *[32]byte,
 ) [32]byte {
 	h := sha256.New()
-	_, _ = h.Write(domPairTH)
+	if roomKey != nil {
+		roomCtx := e2eeHMAC(*roomKey, domRoomCtx)
+		_, _ = h.Write(domPairRKTH)
+		_, _ = h.Write(roomCtx[:])
+		zeroBytes(roomCtx[:])
+	} else {
+		_, _ = h.Write(domPairTH)
+	}
 	_, _ = h.Write(initPeerID[:])
 	_, _ = h.Write(respPeerID[:])
 	_, _ = h.Write(initIDPub[:])
@@ -398,13 +432,40 @@ func computePairTranscriptHash(
 	return out
 }
 
-func computePairAckHash(th1 [32]byte, respNonce [e2eePairNonceLen]byte) [32]byte {
+func computePairAckHash(th1 [32]byte, respNonce [e2eePairNonceLen]byte, useRoomKey bool) [32]byte {
 	h := sha256.New()
-	_, _ = h.Write(domPairAckTH)
+	if useRoomKey {
+		_, _ = h.Write(domPairRKAckTH)
+	} else {
+		_, _ = h.Write(domPairAckTH)
+	}
 	_, _ = h.Write(th1[:])
 	_, _ = h.Write(respNonce[:])
 	var out [32]byte
 	h.Sum(out[:0])
+	return out
+}
+
+func computeRKAckProof(prk [32]byte, initPeerID, respPeerID [e2eePeerIDLen]byte, th2 [32]byte) [32]byte {
+	var msg [11 + e2eePeerIDLen + e2eePeerIDLen + 32]byte
+	off := copy(msg[:], domRKAckProof)
+	off += copy(msg[off:], initPeerID[:])
+	off += copy(msg[off:], respPeerID[:])
+	copy(msg[off:], th2[:])
+	out := e2eeHMAC(prk, msg[:])
+	zeroBytes(msg[:])
+	return out
+}
+
+func computeRKConfirmProof(prk [32]byte, initPeerID, respPeerID [e2eePeerIDLen]byte, th2 [32]byte, initNonce [e2eePairNonceLen]byte) [32]byte {
+	var msg [15 + e2eePeerIDLen + e2eePeerIDLen + 32 + e2eePairNonceLen]byte
+	off := copy(msg[:], domRKConfirmProof)
+	off += copy(msg[off:], initPeerID[:])
+	off += copy(msg[off:], respPeerID[:])
+	off += copy(msg[off:], th2[:])
+	copy(msg[off:], initNonce[:])
+	out := e2eeHMAC(prk, msg[:])
+	zeroBytes(msg[:])
 	return out
 }
 
@@ -435,11 +496,13 @@ const (
 )
 
 // pairSession holds one peer's pairwise PQ handshake state, ratcheting chains,
-// transcript-bound verification code, and hard verification gate.
+// transcript-bound verification code, and hard verification gates.
 type pairSession struct {
-	state       int
-	isInitiator bool
-	verified    bool // HARD GATE: must be true before sending/accepting nick, channel keys, or DM content
+	state        int
+	isInitiator  bool
+	useRoomKey   bool
+	roomVerified bool // Unlocks channel Sender Keys & nick exchange (room-key HMAC proofs verified)
+	idVerified   bool // Unlocks /dm (out-of-band /verify SAS or --trusted-peers)
 
 	localPeerID [e2eePeerIDLen]byte
 	peerID      [e2eePeerIDLen]byte
@@ -447,6 +510,7 @@ type pairSession struct {
 
 	// Pending handshake state (cleared once handshake reaches pairStateReady)
 	pendingTH1       [32]byte
+	pendingTH2       [32]byte
 	pendingInitNonce [e2eePairNonceLen]byte
 	pendingSSX       [32]byte
 	pendingSSM       [32]byte
@@ -463,11 +527,20 @@ type pairSession struct {
 	sas     [8]byte
 }
 
+func (p *pairSession) canChannel() bool {
+	return p != nil && p.state == pairStateReady && (p.roomVerified || p.idVerified)
+}
+
+func (p *pairSession) canDM() bool {
+	return p != nil && p.state == pairStateReady && p.idVerified
+}
+
 func (p *pairSession) Clear() {
 	if p == nil {
 		return
 	}
 	zeroBytes(p.pendingTH1[:])
+	zeroBytes(p.pendingTH2[:])
 	zeroBytes(p.pendingInitNonce[:])
 	zeroBytes(p.pendingSSX[:])
 	zeroBytes(p.pendingSSM[:])
@@ -481,17 +554,28 @@ func (p *pairSession) Clear() {
 	zeroBytes(p.sas[:])
 	p.state = pairStateNone
 	p.isInitiator = false
-	p.verified = false
+	p.useRoomKey = false
+	p.roomVerified = false
+	p.idVerified = false
 	p.txSeq = 0
 	p.rxSeq = 0
 }
 
-func derivePairPRKAndChains(th2 [32]byte, ssX, ssM []byte, isInitiator bool) (prk, txChain, rxChain [32]byte) {
-	var ikm [64]byte
-	copy(ikm[:32], ssX)
-	copy(ikm[32:], ssM)
-	prk = e2eeHMAC(th2, ikm[:])
-	zeroBytes(ikm[:])
+func derivePairPRKAndChains(th2 [32]byte, ssX, ssM []byte, roomKey *[32]byte, isInitiator bool) (prk, txChain, rxChain [32]byte) {
+	if roomKey != nil {
+		var ikm [96]byte
+		copy(ikm[:32], ssX)
+		copy(ikm[32:64], ssM)
+		copy(ikm[64:96], roomKey[:])
+		prk = e2eeHMAC(th2, ikm[:])
+		zeroBytes(ikm[:])
+	} else {
+		var ikm [64]byte
+		copy(ikm[:32], ssX)
+		copy(ikm[32:], ssM)
+		prk = e2eeHMAC(th2, ikm[:])
+		zeroBytes(ikm[:])
+	}
 
 	i2r := e2eeHMAC(prk, domPairI2R)
 	r2i := e2eeHMAC(prk, domPairR2I)
@@ -520,8 +604,8 @@ func derivePairSAS(prk [32]byte, initNonce, respNonce [e2eePairNonceLen]byte) [8
 	return sas
 }
 
-// initiate creates PAIR_INIT for peerBundle (caller must be higher peerID).
-func (p *pairSession) initiate(local *localIdentity, localPeerID, peerID [e2eePeerIDLen]byte, bundle peerPrekeyBundle) ([]byte, error) {
+// initiate creates PAIR_INIT (or PAIR_INIT_RK when roomKey != nil) for peerBundle (caller must be higher peerID).
+func (p *pairSession) initiate(local *localIdentity, localPeerID, peerID [e2eePeerIDLen]byte, bundle peerPrekeyBundle, roomKey *[32]byte) ([]byte, error) {
 	p.Clear()
 	xPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -559,13 +643,14 @@ func (p *pairSession) initiate(local *localIdentity, localPeerID, peerID [e2eePe
 	var mlkemCT [e2eeMLKEMCTLen]byte
 	copy(mlkemCT[:], ct)
 
-	th1 := computePairTranscriptHash(localPeerID, peerID, local.idPub, bundle.idPub, initXPub, bundle.x25519Pub, bundle.mlkemEK, mlkemCT, commitInit)
+	th1 := computePairTranscriptHash(localPeerID, peerID, local.idPub, bundle.idPub, initXPub, bundle.x25519Pub, bundle.mlkemEK, mlkemCT, commitInit, roomKey)
 	sigInit := signPairTH(local.idPriv, domPairInitSig, th1)
 
 	p.localPeerID = localPeerID
 	p.peerID = peerID
 	p.peerBundle = bundle
 	p.isInitiator = true
+	p.useRoomKey = roomKey != nil
 	p.pendingTH1 = th1
 	p.pendingInitNonce = initNonce
 	copy(p.pendingSSX[:], ssX)
@@ -581,8 +666,8 @@ func (p *pairSession) initiate(local *localIdentity, localPeerID, peerID [e2eePe
 	return out, nil
 }
 
-// respond verifies PAIR_INIT, commits a fresh responder nonce, and returns PAIR_ACK.
-func (p *pairSession) respond(local *localIdentity, localPeerID, peerID [e2eePeerIDLen]byte, bundle peerPrekeyBundle, body []byte) ([]byte, error) {
+// respond verifies PAIR_INIT (or PAIR_INIT_RK), commits a fresh responder nonce, and returns PAIR_ACK (or PAIR_ACK_RK).
+func (p *pairSession) respond(local *localIdentity, localPeerID, peerID [e2eePeerIDLen]byte, bundle peerPrekeyBundle, body []byte, roomKey *[32]byte) ([]byte, error) {
 	if p.state != pairStateNone {
 		return nil, errors.New("pairwise handshake already started or complete")
 	}
@@ -597,7 +682,7 @@ func (p *pairSession) respond(local *localIdentity, localPeerID, peerID [e2eePee
 	copy(commitInit[:], body[32+e2eeMLKEMCTLen:32+e2eeMLKEMCTLen+32])
 	sigInit := body[32+e2eeMLKEMCTLen+32:]
 
-	th1 := computePairTranscriptHash(peerID, localPeerID, bundle.idPub, local.idPub, initXPub, local.x25519Pub, local.mlkemEK, mlkemCT, commitInit)
+	th1 := computePairTranscriptHash(peerID, localPeerID, bundle.idPub, local.idPub, initXPub, local.x25519Pub, local.mlkemEK, mlkemCT, commitInit, roomKey)
 	if !verifyPairTH(bundle.idPub, domPairInitSig, th1, sigInit) {
 		return nil, errors.New("PAIR_INIT signature verification failed")
 	}
@@ -629,15 +714,32 @@ func (p *pairSession) respond(local *localIdentity, localPeerID, peerID [e2eePee
 	if _, err := rand.Read(respNonce[:]); err != nil {
 		return nil, err
 	}
-	th2 := computePairAckHash(th1, respNonce)
-	prk, tx, rx := derivePairPRKAndChains(th2, ssX, ssM, false)
+	useRK := roomKey != nil
+	th2 := computePairAckHash(th1, respNonce, useRK)
+	prk, tx, rx := derivePairPRKAndChains(th2, ssX, ssM, roomKey, false)
 	sigResp := signPairTH(local.idPriv, domPairRespSig, th2)
+
+	var out []byte
+	if useRK {
+		proofResp := computeRKAckProof(prk, peerID, localPeerID, th2)
+		out = make([]byte, e2eePairAckRKLen)
+		copy(out[:e2eePairNonceLen], respNonce[:])
+		copy(out[e2eePairNonceLen:e2eePairAckLen], sigResp[:])
+		copy(out[e2eePairAckLen:], proofResp[:])
+		zeroBytes(proofResp[:])
+	} else {
+		out = make([]byte, e2eePairAckLen)
+		copy(out[:e2eePairNonceLen], respNonce[:])
+		copy(out[e2eePairNonceLen:], sigResp[:])
+	}
 
 	p.Clear()
 	p.localPeerID = localPeerID
 	p.peerID = peerID
 	p.peerBundle = bundle
 	p.isInitiator = false
+	p.useRoomKey = useRK
+	p.pendingTH2 = th2
 	p.pendingPRK = prk
 	p.pendingCommit = commitInit
 	p.pendingRespNonce = respNonce
@@ -650,34 +752,58 @@ func (p *pairSession) respond(local *localIdentity, localPeerID, peerID [e2eePee
 	zeroBytes(th1[:])
 	zeroBytes(th2[:])
 
-	out := make([]byte, e2eePairAckLen)
-	copy(out[:e2eePairNonceLen], respNonce[:])
-	copy(out[e2eePairNonceLen:], sigResp[:])
 	return out, nil
 }
 
-// finishAck verifies PAIR_ACK from responder, activates the pairwise session,
-// and returns PAIR_CONFIRM carrying the revealed initiator nonce.
-func (p *pairSession) finishAck(body []byte) ([]byte, error) {
-	if p.state != pairStateWaitAck || len(body) != e2eePairAckLen {
+// finishAck verifies PAIR_ACK (or PAIR_ACK_RK) from responder, activates the pairwise session,
+// and returns PAIR_CONFIRM (or PAIR_CONFIRM_RK) carrying the revealed initiator nonce.
+func (p *pairSession) finishAck(body []byte, roomKey *[32]byte) ([]byte, error) {
+	useRK := roomKey != nil
+	wantLen := e2eePairAckLen
+	if useRK {
+		wantLen = e2eePairAckRKLen
+	}
+	if p.state != pairStateWaitAck || p.useRoomKey != useRK || len(body) != wantLen {
 		return nil, errors.New("unexpected PAIR_ACK")
 	}
 	var respNonce [e2eePairNonceLen]byte
 	copy(respNonce[:], body[:e2eePairNonceLen])
-	sigResp := body[e2eePairNonceLen:]
+	sigResp := body[e2eePairNonceLen:e2eePairAckLen]
 
-	th2 := computePairAckHash(p.pendingTH1, respNonce)
+	th2 := computePairAckHash(p.pendingTH1, respNonce, useRK)
 	if !verifyPairTH(p.peerBundle.idPub, domPairRespSig, th2, sigResp) {
+		zeroBytes(th2[:])
 		p.Clear()
 		return nil, errors.New("PAIR_ACK signature verification failed")
 	}
 
-	prk, tx, rx := derivePairPRKAndChains(th2, p.pendingSSX[:], p.pendingSSM[:], true)
+	prk, tx, rx := derivePairPRKAndChains(th2, p.pendingSSX[:], p.pendingSSM[:], roomKey, true)
+	var confirm []byte
+	if useRK {
+		wantProof := computeRKAckProof(prk, p.localPeerID, p.peerID, th2)
+		gotProof := body[e2eePairAckLen:]
+		match := subtle.ConstantTimeCompare(wantProof[:], gotProof) == 1
+		zeroBytes(wantProof[:])
+		if !match {
+			zeroBytes(prk[:])
+			zeroBytes(tx[:])
+			zeroBytes(rx[:])
+			zeroBytes(th2[:])
+			p.Clear()
+			return nil, errors.New("PAIR_ACK room-key proof mismatch")
+		}
+		proofInit := computeRKConfirmProof(prk, p.localPeerID, p.peerID, th2, p.pendingInitNonce)
+		confirm = make([]byte, e2eePairConfirmRKLen)
+		copy(confirm[:e2eePairConfirmLen], p.pendingInitNonce[:])
+		copy(confirm[e2eePairConfirmLen:], proofInit[:])
+		zeroBytes(proofInit[:])
+	} else {
+		confirm = make([]byte, e2eePairConfirmLen)
+		copy(confirm, p.pendingInitNonce[:])
+	}
+
 	sas := derivePairSAS(prk, p.pendingInitNonce, respNonce)
 	zeroBytes(prk[:])
-
-	confirm := make([]byte, e2eePairConfirmLen)
-	copy(confirm, p.pendingInitNonce[:])
 
 	p.txChain = tx
 	p.rxChain = rx
@@ -690,24 +816,40 @@ func (p *pairSession) finishAck(body []byte) ([]byte, error) {
 	p.rxSeq = 1
 	p.state = pairStateReady
 	zeroBytes(p.pendingTH1[:])
+	zeroBytes(p.pendingTH2[:])
 	zeroBytes(p.pendingInitNonce[:])
 	zeroBytes(p.pendingSSX[:])
 	zeroBytes(p.pendingSSM[:])
 	return confirm, nil
 }
 
-// finishConfirm verifies PAIR_CONFIRM from initiator against its committed nonce
-// and activates the responder's pairwise session.
-func (p *pairSession) finishConfirm(body []byte) error {
-	if p.state != pairStateWaitConfirm || len(body) != e2eePairConfirmLen {
+// finishConfirm verifies PAIR_CONFIRM (or PAIR_CONFIRM_RK) from initiator against its committed nonce
+// and room-key proof, then activates the responder's pairwise session.
+func (p *pairSession) finishConfirm(body []byte, roomKey *[32]byte) error {
+	useRK := roomKey != nil
+	wantLen := e2eePairConfirmLen
+	if useRK {
+		wantLen = e2eePairConfirmRKLen
+	}
+	if p.state != pairStateWaitConfirm || p.useRoomKey != useRK || len(body) != wantLen {
 		return errors.New("unexpected PAIR_CONFIRM")
 	}
 	var initNonce [e2eePairNonceLen]byte
-	copy(initNonce[:], body)
+	copy(initNonce[:], body[:e2eePairNonceLen])
 	commit := computeSASCommit(initNonce)
 	if subtle.ConstantTimeCompare(commit[:], p.pendingCommit[:]) != 1 {
 		p.Clear()
 		return errors.New("PAIR_CONFIRM commitment mismatch")
+	}
+	if useRK {
+		wantProof := computeRKConfirmProof(p.pendingPRK, p.peerID, p.localPeerID, p.pendingTH2, initNonce)
+		gotProof := body[e2eePairConfirmLen:]
+		match := subtle.ConstantTimeCompare(wantProof[:], gotProof) == 1
+		zeroBytes(wantProof[:])
+		if !match {
+			p.Clear()
+			return errors.New("PAIR_CONFIRM room-key proof mismatch")
+		}
 	}
 	p.txChain = p.pendingTX
 	p.rxChain = p.pendingRX
@@ -715,6 +857,7 @@ func (p *pairSession) finishConfirm(body []byte) error {
 	p.txSeq = 1
 	p.rxSeq = 1
 	p.state = pairStateReady
+	zeroBytes(p.pendingTH2[:])
 	zeroBytes(p.pendingPRK[:])
 	zeroBytes(p.pendingCommit[:])
 	zeroBytes(p.pendingRespNonce[:])
@@ -732,9 +875,9 @@ func buildPairMsgAAD(srcID, dstID [e2eePeerIDLen]byte, seq uint64) [37]byte {
 	return aad
 }
 
-// encryptPair seals a pairwise inner message. Hard gate: refuses if !verified.
+// encryptPair seals a pairwise inner message. Hard gate: refuses if !canChannel().
 func (p *pairSession) encryptPair(inner []byte) (seq uint64, ct []byte, err error) {
-	if p.state != pairStateReady || !p.verified {
+	if !p.canChannel() {
 		return 0, nil, errors.New("pairwise session not verified")
 	}
 	if p.txSeq == 0 || p.txSeq == math.MaxUint64 {
@@ -755,9 +898,9 @@ func (p *pairSession) encryptPair(inner []byte) (seq uint64, ct []byte, err erro
 	return seq, ct, nil
 }
 
-// decryptPair opens a pairwise inner message. Hard gate: refuses if !verified.
+// decryptPair opens a pairwise inner message. Hard gate: refuses if !canChannel().
 func (p *pairSession) decryptPair(seq uint64, ct []byte) ([]byte, error) {
-	if p.state != pairStateReady || !p.verified {
+	if !p.canChannel() {
 		return nil, errors.New("pairwise session not verified")
 	}
 	if p.rxSeq == 0 || p.rxSeq == math.MaxUint64 || seq == 0 || seq == math.MaxUint64 || seq < p.rxSeq || seq-p.rxSeq > e2eeMaxRatchetSkip {

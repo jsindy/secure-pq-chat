@@ -9,6 +9,7 @@
 #include "relay_mux.h"
 #include "relay_tls.h"
 #include "secret.h"
+#include "session.h"
 #include "tui.h"
 
 #include <curl/curl.h>
@@ -33,17 +34,17 @@
 #include <unistd.h>
 
 #define TC_SECRET_MAX        256u
-#define TC_MAX_CLIENTS       16u
+#define TC_MAX_CLIENTS       32u
 #define TC_MAX_CHANNELS      16u
 #define TC_MAX_PAYLOAD       2048u
 #define TC_RBUF_CAP          4096u
-#define TC_SRV_WBUF_CAP      262144u
-#define TC_CLI_WBUF_CAP      262144u
+#define TC_SRV_WBUF_CAP      524288u
+#define TC_CLI_WBUF_CAP      524288u
 #define TC_HS_TIMEOUT_MS     20000
 #define TC_IO_TIMEOUT_MS     10000
-#define TC_RATE_LIMIT_PER_S  256u
+#define TC_RATE_LIMIT_PER_S  512u
 #define TC_AUTH_PEER_LIMIT   5u
-#define TC_AUTH_TRACK_MAX    64u
+#define TC_AUTH_TRACK_MAX    128u
 
 enum { ST_FREE = 0, ST_HS = 1, ST_AUTH = 2, ST_ACTIVE = 3 };
 
@@ -511,17 +512,16 @@ static int run_server_loop(server_t *srv, SSL_CTX *ctx, tc_relay_mux *mux) {
         if (pr < 0 && errno != EINTR) break;
         int64_t now = now_ms();
 
-        int cfd = -1;
-        uint8_t peer_pub[32];
-        int ar = tc_relay_mux_accept(mux, &cfd, peer_pub, 0);
-        if (ar < 0) { status = 1; break; }
-        if (ar == 0 && cfd >= 0) {
-            size_t slot = TC_MAX_CLIENTS, pending = 0;
+        for (size_t acc = 0; acc < TC_MAX_CLIENTS; acc++) {
+            int cfd = -1;
+            uint8_t peer_pub[32];
+            int ar = tc_relay_mux_accept(mux, &cfd, peer_pub, 0);
+            if (ar < 0) { status = 1; break; }
+            if (ar != 0 || cfd < 0) break;
+            size_t slot = TC_MAX_CLIENTS;
             for (size_t i = 0; i < TC_MAX_CLIENTS; i++) {
-                if (srv->clients[i].state == ST_FREE && slot == TC_MAX_CLIENTS) slot = i;
-                if (srv->clients[i].state == ST_HS || srv->clients[i].state == ST_AUTH) pending++;
+                if (srv->clients[i].state == ST_FREE) { slot = i; break; }
             }
-            if (pending >= 4u) slot = TC_MAX_CLIENTS;
             uint8_t *wb = (slot < TC_MAX_CLIENTS) ? malloc(TC_SRV_WBUF_CAP) : NULL;
             SSL *ssl = wb ? SSL_new(ctx) : NULL;
             if (!ssl || set_nonblock(cfd) != 0 || SSL_set_fd(ssl, cfd) != 1) {
@@ -535,6 +535,7 @@ static int run_server_loop(server_t *srv, SSL_CTX *ctx, tc_relay_mux *mux) {
                 memcpy(c->peer_pub, peer_pub, 32u);
             }
         }
+        if (status != 0) break;
 
         for (size_t k = 0; k < nfds; k++) {
             conn_t *c = &srv->clients[map[k]];
@@ -593,38 +594,91 @@ static int client_send_frame_cb(void *ctx, uint8_t frame_type, const uint8_t *pa
     return queue_frame(c, frame_type, payload, len) ? 0 : -1;
 }
 
-static int run_client_fd(int fd, SSL_CTX *ctx, const char *nick,
-                         uint8_t *join_pw, size_t join_len,
-                         tc_local_identity *local_id,
-                         const tc_trusted_peers *trusted,
-                         tc_relay_mux *mux, const uint8_t host_key[32]) {
-    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    conn_t c;
-    memset(&c, 0, sizeof(c));
-    c.fd = fd; c.wcap = TC_CLI_WBUF_CAP; c.wbuf = malloc(c.wcap); c.ssl = SSL_new(ctx);
-    if (!c.wbuf || !c.ssl || SSL_set_fd(c.ssl, fd) != 1) {
-        OPENSSL_cleanse(join_pw, TC_SECRET_MAX); conn_close(&c); SSL_CTX_free(ctx); return 1;
+typedef struct {
+    const char *map;
+    const char *ca;
+    const tc_relay_invite *invite;
+    int relay_only;
+    int p2p_lan;
+    const char *session_save_path;
+    const char *identity_file;
+    const char *trusted_peers;
+} client_conn_cfg;
+
+static int client_dial_once(const client_conn_cfg *cfg, SSL_CTX *ctx,
+                            const uint8_t *join_pw, size_t join_len,
+                            const tc_local_identity *local_id,
+                            int accept_timeout_ms,
+                            conn_t *c_out, tc_relay_mux **mux_out) {
+    tc_relay_endpoint ep;
+    char port[6];
+    tc_derp *derp = NULL;
+    tc_relay_mux *mux = NULL;
+    int fd = -1;
+
+    memset(c_out, 0, sizeof(*c_out));
+    c_out->fd = -1;
+    *mux_out = NULL;
+
+    if (tc_relay_map_https(cfg->map, cfg->ca, cfg->invite->region, &ep) != 0) return -1;
+    (void)snprintf(port, sizeof(port), "%u", (unsigned)ep.port);
+    if (tc_derp_open(&derp, ep.host, port, cfg->ca) != 0) return -1;
+    if (tc_relay_mux_start(&mux, derp, cfg->invite, &ep, 0, cfg->relay_only, cfg->p2p_lan) != 0) {
+        tc_derp_close(derp);
+        return -1;
+    }
+    derp = NULL;
+    int acc_rc = 1;
+    int64_t acc_dl = now_ms() + accept_timeout_ms;
+    while (!g_stop) {
+        int64_t rem = acc_dl - now_ms();
+        if (rem <= 0) break;
+        int step = rem > 200 ? 200 : (int)rem;
+        acc_rc = tc_relay_mux_accept(mux, &fd, NULL, step);
+        if (acc_rc <= 0) break;
+    }
+    if (acc_rc != 0 || fd < 0) {
+        tc_relay_mux_stop(mux);
+        return -1;
+    }
+    if (set_nonblock(fd) != 0) {
+        close(fd);
+        tc_relay_mux_stop(mux);
+        return -1;
+    }
+
+    c_out->fd = fd;
+    c_out->wcap = TC_CLI_WBUF_CAP;
+    c_out->wbuf = malloc(c_out->wcap);
+    c_out->ssl = SSL_new(ctx);
+    if (!c_out->wbuf || !c_out->ssl || SSL_set_fd(c_out->ssl, fd) != 1) {
+        conn_close(c_out);
+        tc_relay_mux_stop(mux);
+        return -1;
     }
 
     int64_t dl = now_ms() + TC_HS_TIMEOUT_MS;
     int hs_ok = 0;
     while (!g_stop) {
         ERR_clear_error();
-        int r = SSL_connect(c.ssl);
+        int r = SSL_connect(c_out->ssl);
         if (r == 1) { hs_ok = 1; break; }
-        int e = SSL_get_error(c.ssl, r);
+        int e = SSL_get_error(c_out->ssl, r);
         if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) break;
         int64_t rem = dl - now_ms();
         if (rem <= 0) break;
+        int wait = rem > 250 ? 250 : (int)rem;
         struct pollfd p = { .fd = fd, .events = (e == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT };
-        if (poll(&p, 1, (int)rem) <= 0) break;
+        int pr = poll(&p, 1, wait);
+        if (pr < 0 && errno != EINTR) break;
     }
-    X509 *peer = hs_ok ? SSL_get1_peer_certificate(c.ssl) : NULL;
-    int tls_ok = hs_ok && peer && SSL_get_verify_result(c.ssl) == X509_V_OK && tc_relay_tls_is_hybrid(c.ssl);
+    X509 *peer = hs_ok ? SSL_get1_peer_certificate(c_out->ssl) : NULL;
+    int tls_ok = hs_ok && peer && SSL_get_verify_result(c_out->ssl) == X509_V_OK && tc_relay_tls_is_hybrid(c_out->ssl);
     if (peer) X509_free(peer);
     if (!tls_ok) {
-        fprintf(stderr, "TLS verification failed\n");
-        OPENSSL_cleanse(join_pw, TC_SECRET_MAX); conn_close(&c); SSL_CTX_free(ctx); return 1;
+        conn_close(c_out);
+        tc_relay_mux_stop(mux);
+        return -1;
     }
 
     /* Send 'A' AUTH frame: pass_len(2) || password || prekey_bundle(1312) — NO nickname! */
@@ -633,18 +687,64 @@ static int run_client_fd(int fd, SSL_CTX *ctx, const char *nick,
     auth[1] = (uint8_t)(join_len & 0xffu);
     memcpy(auth + 2u, join_pw, join_len);
     tc_local_identity_encode_bundle(local_id, auth + 2u + join_len);
-    queue_frame(&c, 'A', auth, 2u + join_len + TC_PREKEY_BUNDLE_LEN);
+    (void)queue_frame(c_out, 'A', auth, 2u + join_len + TC_PREKEY_BUNDLE_LEN);
     OPENSSL_cleanse(auth, sizeof(auth));
-    OPENSSL_cleanse(join_pw, TC_SECRET_MAX);
+    c_out->r_ev = POLLIN;
+    *mux_out = mux;
+    return 0;
+}
 
-    c.r_ev = POLLIN;
-    int authed = 0, stdin_open = 1, drop_line = 0, rc = 1, cur_p2p = 0;
+static void save_client_session_after_auth(const client_conn_cfg *cfg,
+                                           const char *nick,
+                                           const uint8_t *room_key,
+                                           const char *bare_invite) {
+    if (!cfg || !cfg->session_save_path || !cfg->session_save_path[0] || !bare_invite || !bare_invite[0]) return;
+    tc_saved_client_session cs;
+    memset(&cs, 0, sizeof(cs));
+    (void)snprintf(cs.nick, sizeof(cs.nick), "%s", nick);
+    if (room_key) {
+        if (tc_invite_format_with_room_key(bare_invite, room_key, cs.invite) != 0) return;
+    } else {
+        (void)snprintf(cs.invite, sizeof(cs.invite), "%s", bare_invite);
+    }
+    if (cfg->map) (void)snprintf(cs.relay_map, sizeof(cs.relay_map), "%s", cfg->map);
+    if (cfg->ca) (void)snprintf(cs.relay_ca, sizeof(cs.relay_ca), "%s", cfg->ca);
+    if (cfg->identity_file) (void)snprintf(cs.identity_file, sizeof(cs.identity_file), "%s", cfg->identity_file);
+    if (cfg->trusted_peers) (void)snprintf(cs.trusted_peers, sizeof(cs.trusted_peers), "%s", cfg->trusted_peers);
+    cs.relay_only = cfg->relay_only;
+    cs.p2p_lan = cfg->p2p_lan;
+    (void)tc_save_client_session(cfg->session_save_path, &cs);
+    tc_saved_client_session_clear(&cs);
+}
+
+static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const char *nick,
+                              uint8_t *join_pw, size_t join_len,
+                              tc_local_identity *local_id,
+                              const tc_trusted_peers *trusted,
+                              const uint8_t *room_key,
+                              const char *bare_invite,
+                              int generated_room_key) {
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    conn_t c;
+    tc_relay_mux *mux = NULL;
+    memset(&c, 0, sizeof(c));
+    c.fd = -1;
+
+    if (client_dial_once(cfg, ctx, join_pw, join_len, local_id, 20000, &c, &mux) != 0) {
+        fprintf(stderr, "invite host was not found or TLS verification failed\n");
+        SSL_CTX_free(ctx);
+        return 1;
+    }
+
+    int authed = 0, ever_authed = 0, offline = 0, server_err = 0;
+    int stdin_open = 1, drop_line = 0, rc = 1, cur_p2p = 0;
     uint32_t sent_cand_gen = 0;
     int64_t auth_dl = now_ms() + TC_HS_TIMEOUT_MS, eof_dl = 0;
+    int64_t next_retry_ms = 0, backoff_ms = 500;
     char inbuf[TC_MSG_MAX + 1u];
     size_t inlen = 0;
     tc_client_ui *ui = calloc(1, sizeof(*ui));
-    if (!ui) { conn_close(&c); SSL_CTX_free(ctx); return 1; }
+    if (!ui) { conn_close(&c); if (mux) tc_relay_mux_stop(mux); SSL_CTX_free(ctx); return 1; }
     int stdin_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
     int stdin_is_tty = isatty(STDIN_FILENO);
     if (!stdin_is_tty && stdin_flags >= 0) (void)set_nonblock(STDIN_FILENO);
@@ -654,8 +754,68 @@ static int run_client_fd(int fd, SSL_CTX *ctx, const char *nick,
             g_winch = 0;
             if (ui->active) tc_ui_resize(ui);
         }
-        if (authed && mux && host_key) {
-            int p2p = tc_relay_mux_peer_status(mux, host_key);
+        int64_t now = now_ms();
+
+        if (offline) {
+            if (!stdin_open) { rc = 0; break; }
+            if (time(NULL) >= (time_t)cfg->invite->expires) {
+                tc_ui_print_sys_tab(ui, 0, "invite expired — disconnecting");
+                rc = 0;
+                break;
+            }
+            if (now >= next_retry_ms) {
+                conn_t nc;
+                tc_relay_mux *nmux = NULL;
+                if (client_dial_once(cfg, ctx, join_pw, join_len, local_id, 5000, &nc, &nmux) == 0) {
+                    c = nc;
+                    mux = nmux;
+                    offline = 0;
+                    authed = 0;
+                    cur_p2p = 0;
+                    sent_cand_gen = 0;
+                    auth_dl = now_ms() + TC_HS_TIMEOUT_MS;
+                    backoff_ms = 500;
+                    continue;
+                }
+                next_retry_ms = now_ms() + backoff_ms;
+                backoff_ms *= 2;
+                if (backoff_ms > 15000) backoff_ms = 15000;
+            }
+            struct pollfd pstdin = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+            int pr = poll(&pstdin, 1, 50);
+            if (pr < 0 && errno != EINTR) break;
+            if (pr > 0 && (pstdin.revents & (POLLIN | POLLHUP))) {
+                uint8_t tmp[512];
+                ssize_t r = read(STDIN_FILENO, tmp, sizeof(tmp));
+                if (ui->active) {
+                    if (r == 0) stdin_open = 0;
+                    else if (r > 0) {
+                        int stop_req = 0, eof_req = 0;
+                        tc_ui_feed_tty(ui, tmp, (size_t)r, &stop_req, &eof_req);
+                        if (stop_req) g_stop = 1;
+                        if (eof_req) stdin_open = 0;
+                    } else if (errno != EAGAIN && errno != EINTR) stdin_open = 0;
+                } else {
+                    if (r == 0) stdin_open = 0;
+                    else if (r > 0) {
+                        for (ssize_t i = 0; i < r; i++) {
+                            if (tmp[i] == '\n') {
+                                while (inlen > 0 && inbuf[inlen - 1u] == '\r') inlen--;
+                                if (!drop_line && inlen > 0) tc_ui_submit_line(ui, inbuf, inlen);
+                                inlen = 0; drop_line = 0;
+                            } else if (!drop_line) {
+                                if (inlen < TC_MSG_MAX) inbuf[inlen++] = (char)tmp[i];
+                                else drop_line = 1;
+                            }
+                        }
+                    } else if (errno != EAGAIN && errno != EINTR) stdin_open = 0;
+                }
+            }
+            continue;
+        }
+
+        if (authed && mux) {
+            int p2p = tc_relay_mux_peer_status(mux, cfg->invite->host_key);
             if (p2p != cur_p2p) {
                 cur_p2p = p2p;
                 if (ui->active) tc_ui_set_transport(ui, p2p);
@@ -669,145 +829,196 @@ static int run_client_fd(int fd, SSL_CTX *ctx, const char *nick,
                 sent_cand_gen = g;
             }
         }
-        int64_t now = now_ms();
-        if (!authed && now > auth_dl) { fprintf(stderr, "auth timeout\n"); break; }
-        if (c.wlen > c.woff && !flush_write(&c, now)) break;
-        if (authed && !stdin_open && c.wlen == c.woff) {
+        int conn_lost = 0;
+        if (!authed && now > auth_dl) {
+            if (!ever_authed) { fprintf(stderr, "auth timeout\n"); break; }
+            conn_lost = 1;
+        }
+        if (!conn_lost && c.wlen > c.woff && !flush_write(&c, now)) conn_lost = 1;
+        if (!conn_lost && authed && !stdin_open && c.wlen == c.woff) {
             if (!eof_dl) eof_dl = now + 250;
             if (now >= eof_dl) { rc = 0; break; }
         }
-        struct pollfd pfds[2];
-        nfds_t nfds = 1;
-        pfds[0].fd = fd; pfds[0].events = c.r_ev | c.w_ev; pfds[0].revents = 0;
-        if (authed && stdin_open && (c.wcap - c.wlen) >= TC_MAX_PAYLOAD + 3u) {
-            pfds[1].fd = STDIN_FILENO; pfds[1].events = POLLIN; pfds[1].revents = 0; nfds = 2;
-        }
-        int pr = poll(pfds, nfds, 50);
-        if (pr < 0 && errno != EINTR) break;
-        if (pr > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
-            !(pfds[0].revents & (POLLIN | POLLOUT))) break;
 
-        if (pr > 0 && (pfds[0].revents & c.r_ev)) {
-            int ok = 1;
-            for (;;) {
-                ERR_clear_error();
-                int n = SSL_read(c.ssl, c.rbuf + c.rlen, (int)(sizeof(c.rbuf) - c.rlen));
-                if (n > 0) {
-                    c.rlen += (size_t)n;
-                    while (c.rlen >= 3u) {
-                        size_t flen = ((size_t)c.rbuf[0] << 8) | c.rbuf[1];
-                        if (flen > TC_MAX_PAYLOAD) { ok = 0; break; }
-                        if (c.rlen < 3u + flen) break;
-                        uint8_t t = c.rbuf[2], *p = c.rbuf + 3;
-                        if (t == 'O' && !authed && flen == TC_PEER_ID_LEN) {
-                            authed = 1;
-                            if (c.wlen == c.woff) OPENSSL_cleanse(c.wbuf, c.wcap);
-                            tc_ui_init(ui, nick, p, local_id, trusted, client_send_frame_cb, &c);
-                            if (mux && host_key) {
-                                uint8_t p2p_key[32];
-                                if (tc_relay_tls_export_p2p_key(c.ssl, p2p_key) == 0) {
-                                    tc_relay_mux_enable_p2p(mux, host_key, p2p_key);
-                                    OPENSSL_cleanse(p2p_key, sizeof(p2p_key));
-                                    uint8_t cands[TC_P2P_MAX_CAND_PAYLOAD];
-                                    uint32_t g = 0;
-                                    size_t clen = tc_relay_mux_local_cands(mux, cands, &g);
-                                    if (clen > 0) {
-                                        (void)queue_frame(&c, 'X', cands, clen);
-                                        sent_cand_gen = g;
+        if (!conn_lost) {
+            struct pollfd pfds[2];
+            nfds_t nfds = 1;
+            pfds[0].fd = c.fd; pfds[0].events = c.r_ev | c.w_ev; pfds[0].revents = 0;
+            if (authed && stdin_open && (c.wcap - c.wlen) >= TC_MAX_PAYLOAD + 3u) {
+                pfds[1].fd = STDIN_FILENO; pfds[1].events = POLLIN; pfds[1].revents = 0; nfds = 2;
+            }
+            int pr = poll(pfds, nfds, 50);
+            if (pr < 0 && errno != EINTR) break;
+            if (pr > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+                !(pfds[0].revents & (POLLIN | POLLOUT))) {
+                conn_lost = 1;
+            }
+
+            if (!conn_lost && pr > 0 && (pfds[0].revents & c.r_ev)) {
+                int ok = 1;
+                for (;;) {
+                    ERR_clear_error();
+                    int n = SSL_read(c.ssl, c.rbuf + c.rlen, (int)(sizeof(c.rbuf) - c.rlen));
+                    if (n > 0) {
+                        c.rlen += (size_t)n;
+                        while (c.rlen >= 3u) {
+                            size_t flen = ((size_t)c.rbuf[0] << 8) | c.rbuf[1];
+                            if (flen > TC_MAX_PAYLOAD) { ok = 0; break; }
+                            if (c.rlen < 3u + flen) break;
+                            uint8_t t = c.rbuf[2], *p = c.rbuf + 3;
+                            if (t == 'O' && !authed && flen == TC_PEER_ID_LEN) {
+                                authed = 1;
+                                if (c.wlen == c.woff) OPENSSL_cleanse(c.wbuf, c.wcap);
+                                int first_connect = !ever_authed;
+                                if (first_connect) {
+                                    ever_authed = 1;
+                                    save_client_session_after_auth(cfg, nick, room_key, bare_invite);
+                                    tc_ui_init(ui, nick, p, local_id, trusted, room_key, bare_invite, client_send_frame_cb, &c);
+                                } else {
+                                    tc_ui_on_reconnect(ui, p, client_send_frame_cb, &c);
+                                }
+                                if (mux) {
+                                    uint8_t p2p_key[32];
+                                    if (tc_relay_tls_export_p2p_key(c.ssl, p2p_key) == 0) {
+                                        tc_relay_mux_enable_p2p(mux, cfg->invite->host_key, p2p_key);
+                                        OPENSSL_cleanse(p2p_key, sizeof(p2p_key));
+                                        uint8_t cands[TC_P2P_MAX_CAND_PAYLOAD];
+                                        uint32_t g = 0;
+                                        size_t clen = tc_relay_mux_local_cands(mux, cands, &g);
+                                        if (clen > 0) {
+                                            (void)queue_frame(&c, 'X', cands, clen);
+                                            sent_cand_gen = g;
+                                        }
                                     }
                                 }
-                            }
-                            (void)tc_ui_join_channel(ui, "#general");
-                            if (ui->active) {
-                                char sh[8], msg[160];
-                                tc_format_peer_short(p, sh);
-                                (void)snprintf(msg, sizeof(msg),
-                                               "connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)",
-                                               nick, sh);
-                                tc_ui_print_sys_tab(ui, 0, msg);
-                            } else {
-                                fprintf(stderr, "invite host verified via DERP; hybrid TLS ready\n");
-                            }
-                        } else if (t == 'X' && authed && flen > 0 && flen <= TC_P2P_MAX_CAND_PAYLOAD) {
-                            if (mux && host_key) tc_relay_mux_add_cands(mux, host_key, p, flen);
-                        } else if (t == 'J' && authed) {
-                            tc_ui_on_peer_join(ui, p, flen);
-                        } else if (t == 'L' && authed) {
-                            tc_ui_on_peer_leave(ui, p, flen);
-                        } else if (t == 'K' && authed) {
-                            tc_ui_on_pair_hs(ui, p, flen);
-                        } else if (t == 'P' && authed) {
-                            tc_ui_on_pair_msg(ui, p, flen);
-                        } else if (t == '+' && authed) {
-                            tc_ui_on_chan_join(ui, p, flen);
-                        } else if (t == '-' && authed) {
-                            tc_ui_on_chan_part(ui, p, flen);
-                        } else if (t == 'C' && authed) {
-                            tc_ui_on_chan_msg(ui, p, flen);
-                        } else if (t == 'E') {
-                            char se[TC_MSG_MAX + 1u];
-                            tc_sanitize_text(p, flen > TC_MSG_MAX ? TC_MSG_MAX : flen, se, sizeof(se));
-                            tc_ui_cleanup(ui);
-                            fprintf(stderr, "server error: %s\n", se);
-                            ok = 0; break;
-                        } else { ok = 0; break; }
-                        size_t rem = c.rlen - (3u + flen);
-                        if (rem) memmove(c.rbuf, c.rbuf + 3u + flen, rem);
-                        c.rlen = rem;
-                        if (c.wlen > c.wcap / 2u && !flush_write(&c, now_ms())) { ok = 0; break; }
+                                if (first_connect) {
+                                    (void)tc_ui_join_channel(ui, "#general");
+                                    if (ui->active) {
+                                        char sh[8], msg[220];
+                                        tc_format_peer_short(p, sh);
+                                        if (room_key) {
+                                            (void)snprintf(msg, sizeof(msg),
+                                                           "connected as %s (%s) — blind host, hybrid PQ TLS + E2EE [room-key mode] (type /invite or /help)",
+                                                           nick, sh);
+                                        } else {
+                                            (void)snprintf(msg, sizeof(msg),
+                                                           "connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)",
+                                                           nick, sh);
+                                        }
+                                        tc_ui_print_sys_tab(ui, 0, msg);
+                                    } else {
+                                        fprintf(stderr, "invite host verified via DERP; hybrid TLS ready\n");
+                                    }
+                                    if (generated_room_key && ui->share_invite[0]) {
+                                        char smsg[TC_RELAY_INVITE_WITH_KEY_CHARS + 32u];
+                                        (void)snprintf(smsg, sizeof(smsg), "Share room invite: %s", ui->share_invite);
+                                        tc_ui_print_sys_tab(ui, 0, smsg);
+                                        OPENSSL_cleanse(smsg, sizeof(smsg));
+                                    }
+                                }
+                            } else if (t == 'X' && authed && flen > 0 && flen <= TC_P2P_MAX_CAND_PAYLOAD) {
+                                if (mux) tc_relay_mux_add_cands(mux, cfg->invite->host_key, p, flen);
+                            } else if (t == 'J' && authed) {
+                                tc_ui_on_peer_join(ui, p, flen);
+                            } else if (t == 'L' && authed) {
+                                tc_ui_on_peer_leave(ui, p, flen);
+                            } else if (t == 'K' && authed) {
+                                tc_ui_on_pair_hs(ui, p, flen);
+                            } else if (t == 'P' && authed) {
+                                tc_ui_on_pair_msg(ui, p, flen);
+                            } else if (t == '+' && authed) {
+                                tc_ui_on_chan_join(ui, p, flen);
+                            } else if (t == '-' && authed) {
+                                tc_ui_on_chan_part(ui, p, flen);
+                            } else if (t == 'C' && authed) {
+                                tc_ui_on_chan_msg(ui, p, flen);
+                            } else if (t == 'E') {
+                                char se[TC_MSG_MAX + 1u];
+                                tc_sanitize_text(p, flen > TC_MSG_MAX ? TC_MSG_MAX : flen, se, sizeof(se));
+                                server_err = 1;
+                                if (ever_authed) tc_ui_print_sys_tab(ui, 0, "reconnection rejected by host (authentication failed)");
+                                else fprintf(stderr, "server error: %s\n", se);
+                                ok = 0; break;
+                            } else { ok = 0; break; }
+                            size_t rem = c.rlen - (3u + flen);
+                            if (rem) memmove(c.rbuf, c.rbuf + 3u + flen, rem);
+                            c.rlen = rem;
+                            if (c.wlen > c.wcap / 2u && !flush_write(&c, now_ms())) { ok = 0; break; }
+                        }
+                        if (!ok) break;
+                        continue;
                     }
-                    if (!ok) break;
-                    continue;
+                    int e = SSL_get_error(c.ssl, n);
+                    if (e == SSL_ERROR_WANT_READ) { c.r_ev = POLLIN; break; }
+                    if (e == SSL_ERROR_WANT_WRITE) { c.r_ev = POLLOUT; break; }
+                    if (e == SSL_ERROR_ZERO_RETURN && authed && !stdin_open) rc = 0;
+                    ok = 0; break;
                 }
-                int e = SSL_get_error(c.ssl, n);
-                if (e == SSL_ERROR_WANT_READ) { c.r_ev = POLLIN; break; }
-                if (e == SSL_ERROR_WANT_WRITE) { c.r_ev = POLLOUT; break; }
-                if (e == SSL_ERROR_ZERO_RETURN && authed) rc = 0;
-                ok = 0; break;
+                if (!ok) conn_lost = 1;
             }
-            if (!ok) { if (!authed) fprintf(stderr, "auth failed\n"); break; }
+
+            if (!conn_lost && pr > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP))) {
+                uint8_t tmp[512];
+                ssize_t r = read(STDIN_FILENO, tmp, sizeof(tmp));
+                if (ui->active) {
+                    if (r == 0) {
+                        stdin_open = 0;
+                    } else if (r > 0) {
+                        int stop_req = 0, eof_req = 0;
+                        tc_ui_feed_tty(ui, tmp, (size_t)r, &stop_req, &eof_req);
+                        if (stop_req) g_stop = 1;
+                        if (eof_req) stdin_open = 0;
+                    } else if (errno != EAGAIN && errno != EINTR) {
+                        stdin_open = 0;
+                    }
+                } else {
+                    if (r == 0) {
+                        stdin_open = 0;
+                        if (inlen > 0 && !drop_line) tc_ui_submit_line(ui, inbuf, inlen);
+                        inlen = 0;
+                    } else if (r > 0) {
+                        for (ssize_t i = 0; i < r; i++) {
+                            if (tmp[i] == '\n') {
+                                while (inlen > 0 && inbuf[inlen - 1u] == '\r') inlen--;
+                                if (!drop_line && inlen > 0) tc_ui_submit_line(ui, inbuf, inlen);
+                                inlen = 0; drop_line = 0;
+                            } else if (!drop_line) {
+                                if (inlen < TC_MSG_MAX) inbuf[inlen++] = (char)tmp[i];
+                                else drop_line = 1;
+                            }
+                        }
+                    } else if (errno != EAGAIN && errno != EINTR) stdin_open = 0;
+                }
+            }
         }
 
-        if (pr > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP))) {
-            uint8_t tmp[512];
-            ssize_t r = read(STDIN_FILENO, tmp, sizeof(tmp));
-            if (ui->active) {
-                if (r == 0) {
-                    stdin_open = 0;
-                } else if (r > 0) {
-                    int stop_req = 0, eof_req = 0;
-                    tc_ui_feed_tty(ui, tmp, (size_t)r, &stop_req, &eof_req);
-                    if (stop_req) g_stop = 1;
-                    if (eof_req) stdin_open = 0;
-                } else if (errno != EAGAIN && errno != EINTR) {
-                    stdin_open = 0;
-                }
-            } else {
-                if (r == 0) {
-                    stdin_open = 0;
-                    if (inlen > 0 && !drop_line) tc_ui_submit_line(ui, inbuf, inlen);
-                    inlen = 0;
-                } else if (r > 0) {
-                    for (ssize_t i = 0; i < r; i++) {
-                        if (tmp[i] == '\n') {
-                            while (inlen > 0 && inbuf[inlen - 1u] == '\r') inlen--;
-                            if (!drop_line && inlen > 0) tc_ui_submit_line(ui, inbuf, inlen);
-                            inlen = 0; drop_line = 0;
-                        } else if (!drop_line) {
-                            if (inlen < TC_MSG_MAX) inbuf[inlen++] = (char)tmp[i];
-                            else drop_line = 1;
-                        }
-                    }
-                } else if (errno != EAGAIN && errno != EINTR) stdin_open = 0;
+        if (conn_lost) {
+            conn_close(&c);
+            if (mux) { tc_relay_mux_stop(mux); mux = NULL; }
+            if (!ever_authed) {
+                fprintf(stderr, "auth failed\n");
+                break;
             }
+            if (server_err || !stdin_open || g_stop) {
+                if (!server_err && !stdin_open) rc = 0;
+                break;
+            }
+            if (!ui->disconnected) {
+                tc_ui_on_disconnect(ui);
+            }
+            offline = 1;
+            next_retry_ms = now_ms() + backoff_ms;
+            backoff_ms *= 2;
+            if (backoff_ms > 15000) backoff_ms = 15000;
         }
     }
 
-    if (g_stop && authed) rc = 0;
+    if (g_stop && ever_authed) rc = 0;
     tc_ui_cleanup(ui);
     OPENSSL_cleanse(ui, sizeof(*ui));
     free(ui);
     conn_close(&c);
+    if (mux) tc_relay_mux_stop(mux);
     SSL_CTX_free(ctx);
     if (stdin_flags >= 0) (void)fcntl(STDIN_FILENO, F_SETFL, stdin_flags);
     return rc;
@@ -815,9 +1026,12 @@ static int run_client_fd(int fd, SSL_CTX *ctx, const char *nick,
 
 typedef struct {
     const char *map, *ca, *nick, *password_file, *invite_file, *identity_file, *trusted_peers;
+    const char *session_file, *state_file;
     uint16_t region;
     int relay_only;
     int p2p_lan;
+    int no_save;
+    int set_map, set_ca, set_nick, set_identity, set_trusted, set_relay_only, set_p2p_lan;
 } cli_opts;
 
 static int read_hidden_ex(const char *prompt, uint8_t *out, size_t cap, size_t *n, int is_invite) {
@@ -909,24 +1123,113 @@ static int prompt_visible_nick(char out[TC_NICK_MAX + 1u]) {
     return -1;
 }
 
+static int prompt_room_key(uint8_t room_key_out[TC_ROOM_KEY_BYTES], int *has_rk_out, int *generated_out) {
+    *has_rk_out = 0;
+    *generated_out = 0;
+    OPENSSL_cleanse(room_key_out, TC_ROOM_KEY_BYTES);
+    if (!isatty(STDIN_FILENO)) return 0;
+
+    char line[128];
+    for (int attempt = 1; attempt <= 3 && !g_stop; attempt++) {
+        fprintf(stderr, "Room key? [Enter = generate new, 'none' = manual /verify]: ");
+        fflush(stderr);
+        if (!fgets(line, sizeof(line), stdin)) {
+            OPENSSL_cleanse(line, sizeof(line));
+            if (g_stop) return -1;
+            return 0;
+        }
+        size_t len = strlen(line);
+        int overflow = (len == sizeof(line) - 1u && line[len - 1u] != '\n');
+        if (overflow) {
+            int ch;
+            while ((ch = fgetc(stdin)) != '\n' && ch != EOF) {}
+        }
+        while (len > 0 && is_ascii_space((uint8_t)line[len - 1u])) line[--len] = '\0';
+        size_t start = 0;
+        while (start < len && is_ascii_space((uint8_t)line[start])) start++;
+        const char *trimmed = line + start;
+        size_t tlen = len - start;
+
+        if (!overflow && tlen == 0) {
+            OPENSSL_cleanse(line, sizeof(line));
+            randombytes_buf(room_key_out, TC_ROOM_KEY_BYTES);
+            *has_rk_out = 1;
+            *generated_out = 1;
+            return 0;
+        }
+        if (!overflow && tlen == 4u &&
+            (trimmed[0] == 'n' || trimmed[0] == 'N') &&
+            (trimmed[1] == 'o' || trimmed[1] == 'O') &&
+            (trimmed[2] == 'n' || trimmed[2] == 'N') &&
+            (trimmed[3] == 'e' || trimmed[3] == 'E')) {
+            OPENSSL_cleanse(line, sizeof(line));
+            return 0;
+        }
+        if (!overflow) {
+            const char *cand = (trimmed[0] == '#') ? trimmed + 1 : trimmed;
+            if (tc_room_key_parse(cand, room_key_out) == 0) {
+                OPENSSL_cleanse(line, sizeof(line));
+                *has_rk_out = 1;
+                *generated_out = 0;
+                return 0;
+            }
+        }
+        OPENSSL_cleanse(line, sizeof(line));
+        if (attempt < 3) {
+            fprintf(stderr, "invalid choice (press Enter for new room key, or type 'none') - try again (%d left)\n", 3 - attempt);
+        }
+    }
+    return -1;
+}
+
+static int prompt_saved_session_choice(const char *summary, const char *prompt) {
+    fprintf(stderr, "%s\n", summary);
+    char line[64];
+    for (int attempt = 1; attempt <= 3 && !g_stop; attempt++) {
+        fprintf(stderr, "%s", prompt);
+        fflush(stderr);
+        if (!fgets(line, sizeof(line), stdin)) break;
+        size_t len = strlen(line);
+        while (len > 0 && is_ascii_space((uint8_t)line[len - 1u])) line[--len] = '\0';
+        size_t start = 0;
+        while (start < len && is_ascii_space((uint8_t)line[start])) start++;
+        const char *s = line + start;
+        size_t n = len - start;
+        if (n == 0 || strcasecmp(s, "y") == 0 || strcasecmp(s, "yes") == 0 ||
+            strcasecmp(s, "r") == 0 || strcasecmp(s, "rejoin") == 0 || strcasecmp(s, "resume") == 0)
+            return TC_SESSION_USE;
+        if (strcasecmp(s, "n") == 0 || strcasecmp(s, "new") == 0)
+            return TC_SESSION_NEW;
+        if (strcasecmp(s, "d") == 0 || strcasecmp(s, "del") == 0 || strcasecmp(s, "delete") == 0)
+            return TC_SESSION_DELETE;
+        if (attempt < 3) {
+            fprintf(stderr, "invalid choice (Enter = resume, 'n' = new, 'd' = delete) - try again (%d left)\n", 3 - attempt);
+        }
+    }
+    return TC_SESSION_NEW;
+}
+
 static int cli_opts_parse(cli_opts *o, int argc, char **argv, int host) {
     memset(o, 0, sizeof(*o));
     o->map = TC_RELAY_MAP_URL;
     o->region = 301;
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "--relay-only") == 0) { o->relay_only = 1; continue; }
-        if (strcmp(a, "--p2p-lan") == 0) { o->p2p_lan = 1; continue; }
+        if (strcmp(a, "--relay-only") == 0) { o->relay_only = 1; o->set_relay_only = 1; continue; }
+        if (strcmp(a, "--p2p-lan") == 0) { o->p2p_lan = 1; o->set_p2p_lan = 1; continue; }
+        if (strcmp(a, "--no-save") == 0) { o->no_save = 1; continue; }
         if (i + 1 >= argc) return -1;
         const char *v = argv[++i];
-        if (strcmp(a, "--relay-map") == 0) o->map = v;
-        else if (strcmp(a, "--relay-ca-file") == 0) o->ca = v;
+        if (strcmp(a, "--relay-map") == 0) { o->map = v; o->set_map = 1; }
+        else if (strcmp(a, "--relay-ca-file") == 0) { o->ca = v; o->set_ca = 1; }
         else if (strcmp(a, "--password-file") == 0) o->password_file = v;
         else if (host && strcmp(a, "--region") == 0) { if (parse_u16(v, &o->region) != 0) return -1; }
-        else if (!host && strcmp(a, "--nick") == 0) o->nick = v;
+        else if (host && strcmp(a, "--state-file") == 0) o->state_file = v;
+        else if (!host && strcmp(a, "--nick") == 0) { o->nick = v; o->set_nick = 1; }
         else if (!host && strcmp(a, "--invite-file") == 0) o->invite_file = v;
-        else if (!host && strcmp(a, "--identity-file") == 0) o->identity_file = v;
-        else if (!host && strcmp(a, "--trusted-peers") == 0) o->trusted_peers = v;
+        else if (!host && strcmp(a, "--identity-file") == 0) { o->identity_file = v; o->set_identity = 1; }
+        else if (!host && strcmp(a, "--trusted-peers") == 0) { o->trusted_peers = v; o->set_trusted = 1; }
+        else if (!host && strcmp(a, "--session-file") == 0) o->session_file = v;
         else return -1;
     }
     if (!host && o->nick && !tc_valid_nick(o->nick, strlen(o->nick))) return -1;
@@ -951,6 +1254,16 @@ static int cli_read_password(const char *file, const char *prompt, uint8_t *secr
     return -1;
 }
 
+static void sleep_interruptible_ms(int64_t ms) {
+    int64_t end = now_ms() + ms;
+    while (!g_stop) {
+        int64_t rem = end - now_ms();
+        if (rem <= 0) break;
+        int wait = rem > 100 ? 100 : (int)rem;
+        (void)poll(NULL, 0, wait);
+    }
+}
+
 static int run_relay_cli(int argc, char **argv, int host) {
     cli_opts o;
     if (cli_opts_parse(&o, argc, argv, host) != 0) {
@@ -958,7 +1271,23 @@ static int run_relay_cli(int argc, char **argv, int host) {
         return 2;
     }
 
+    int is_tty = isatty(STDIN_FILENO);
+    time_t now = time(NULL);
+    if (now <= 0) return 1;
+
     char nick_buf[TC_NICK_MAX + 1u] = {0};
+    char map_buf[TC_SESSION_PATH_MAX] = {0};
+    char ca_buf[TC_SESSION_PATH_MAX] = {0};
+    char id_buf[TC_SESSION_PATH_MAX] = {0};
+    char tp_buf[TC_SESSION_PATH_MAX] = {0};
+    char session_path[TC_SESSION_PATH_MAX] = {0};
+    char state_path[TC_SESSION_PATH_MAX] = {0};
+
+    (void)snprintf(map_buf, sizeof(map_buf), "%s", o.map);
+    if (o.ca) (void)snprintf(ca_buf, sizeof(ca_buf), "%s", o.ca);
+    if (o.identity_file) (void)snprintf(id_buf, sizeof(id_buf), "%s", o.identity_file);
+    if (o.trusted_peers) (void)snprintf(tp_buf, sizeof(tp_buf), "%s", o.trusted_peers);
+
     tc_local_identity local_id;
     memset(&local_id, 0, sizeof(local_id));
     int has_local_id = 0;
@@ -966,43 +1295,8 @@ static int run_relay_cli(int argc, char **argv, int host) {
     memset(&trusted, 0, sizeof(trusted));
     char err[256];
 
-    if (!host) {
-        if (o.nick) {
-            (void)snprintf(nick_buf, sizeof(nick_buf), "%s", o.nick);
-        } else if (prompt_visible_nick(nick_buf) != 0) {
-            return 2;
-        }
-        uint8_t seed[32];
-        int use_seed = 0;
-        if (o.identity_file) {
-            if (tc_load_identity_seed(o.identity_file, seed, err, sizeof(err)) != 0) {
-                fprintf(stderr, "identity error: %s\n", err);
-                return 1;
-            }
-            use_seed = 1;
-        }
-        int id_rc = tc_local_identity_init(&local_id, use_seed ? seed : NULL);
-        OPENSSL_cleanse(seed, sizeof(seed));
-        if (id_rc != 0) {
-            fprintf(stderr, "failed to initialize PQ identity\n");
-            return 1;
-        }
-        has_local_id = 1;
-        if (o.trusted_peers) {
-            if (tc_load_trusted_peers(o.trusted_peers, &trusted, err, sizeof(err)) != 0) {
-                fprintf(stderr, "trusted peers error: %s\n", err);
-                tc_local_identity_clear(&local_id);
-                return 1;
-            }
-        }
-    }
-
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
-        if (has_local_id) tc_local_identity_clear(&local_id);
-        return 1;
-    }
-
     tc_relay_invite invite = {0};
+    uint8_t derp_priv[32] = {0};
     tc_derp *derp = NULL;
     tc_relay_mux *mux = NULL;
     SSL_CTX *ctx = NULL;
@@ -1010,98 +1304,287 @@ static int run_relay_cli(int argc, char **argv, int host) {
     tc_relay_endpoint ep;
     uint8_t join_pw[TC_SECRET_MAX] = {0};
     size_t join_len = 0;
-    char token[TC_RELAY_INVITE_CHARS + 3] = {0}, port[6];
+    uint8_t room_key[TC_ROOM_KEY_BYTES] = {0};
+    int has_room_key = 0, generated_room_key = 0;
+    char bare_invite[TC_RELAY_INVITE_CHARS + 1] = {0};
+    char token[TC_RELAY_INVITE_INPUT_MAX + 2] = {0}, port[6];
     int rc = 1;
-    time_t now = time(NULL);
-    if (now <= 0) goto finish;
+    int curl_inited = 0;
 
     if (host) {
-        invite.region = o.region;
-        invite.expires = (uint64_t)now + 7u * 24u * 60u * 60u;
-        randombytes_buf(invite.admission_secret, sizeof(invite.admission_secret));
-        ctx = tc_relay_tls_host(invite.host_cert_pin);
-    } else {
-        if (o.invite_file) {
-            uint8_t raw[512];
-            size_t rlen = 0, len = 0;
-            if (tc_read_secret_file(o.invite_file, raw, sizeof(raw), &rlen, 0, err, sizeof(err)) != 0) {
-                fprintf(stderr, "could not read invite file: %s\n", err);
-                goto finish;
-            }
-            for (size_t i = 0; i < rlen; i++) {
-                if (is_ascii_space(raw[i])) continue;
-                if (len >= TC_RELAY_INVITE_CHARS) { len = TC_RELAY_INVITE_CHARS + 1u; break; }
-                token[len++] = (char)raw[i];
-            }
-            OPENSSL_cleanse(raw, sizeof(raw));
-            token[len <= TC_RELAY_INVITE_CHARS ? len : TC_RELAY_INVITE_CHARS] = '\0';
-            if (len != TC_RELAY_INVITE_CHARS || tc_invite_parse(token, (uint64_t)now, &invite) != 0) {
-                fprintf(stderr, "invalid or expired relay invite\n");
-                goto finish;
-            }
-        } else {
-            int parsed = 0;
-            for (int attempt = 1; attempt <= 3 && !g_stop; attempt++) {
-                size_t len = 0;
-                memset(token, 0, sizeof(token));
-                if (read_hidden_ex("Private relay invite (hidden): ", (uint8_t *)token, TC_RELAY_INVITE_CHARS, &len, 1) == 0) {
-                    token[len] = '\0';
-                    if (tc_invite_parse(token, (uint64_t)time(NULL), &invite) == 0) { parsed = 1; break; }
-                }
-                OPENSSL_cleanse(token, sizeof(token));
-                if (g_stop) break;
-                if (attempt < 3) {
-                    fprintf(stderr, "invalid or expired invite (expected tc4. token) - try again (%d left)\n", 3 - attempt);
-                }
-            }
-            if (!parsed) { fprintf(stderr, "invalid or expired relay invite\n"); goto finish; }
+        if (!o.no_save) {
+            if (o.state_file) (void)snprintf(state_path, sizeof(state_path), "%s", o.state_file);
+            else if (is_tty) (void)tc_default_session_path("host-session", state_path, sizeof(state_path));
         }
-        OPENSSL_cleanse(token, sizeof(token));
+        int resumed = 0;
+        if (state_path[0]) {
+            tc_saved_host_state *saved = calloc(1, sizeof(*saved));
+            if (saved && tc_load_host_state(state_path, (uint64_t)now, saved) == 0) {
+                int choice = TC_SESSION_USE;
+                if (is_tty) {
+                    char exp_str[32], summary[160];
+                    tc_format_expiry_remaining(saved->expires, (uint64_t)now, exp_str, sizeof(exp_str));
+                    (void)snprintf(summary, sizeof(summary), "Saved host session found: region=%u, expires in %s",
+                                   (unsigned)saved->region, exp_str);
+                    choice = prompt_saved_session_choice(
+                        summary, "Resume saved host session or start new? [Enter = resume, 'n' = new room, 'd' = delete saved]: ");
+                }
+                if (choice == TC_SESSION_USE) {
+                    SSL_CTX *lctx = tc_relay_tls_host_load(saved->tls_ed25519_seed, saved->tls_cert_der,
+                                                           saved->tls_cert_der_len, invite.host_cert_pin);
+                    if (lctx) {
+                        invite.region = saved->region;
+                        invite.expires = saved->expires;
+                        memcpy(invite.admission_secret, saved->admission_secret, 32u);
+                        memcpy(derp_priv, saved->derp_priv, 32u);
+                        ctx = lctx;
+                        if (!o.set_map && saved->relay_map[0]) (void)snprintf(map_buf, sizeof(map_buf), "%s", saved->relay_map);
+                        if (!o.set_ca && saved->relay_ca[0]) (void)snprintf(ca_buf, sizeof(ca_buf), "%s", saved->relay_ca);
+                        if (!o.set_relay_only) o.relay_only = saved->relay_only;
+                        if (!o.set_p2p_lan) o.p2p_lan = saved->p2p_lan;
+                        resumed = 1;
+                        char exp_str[32];
+                        tc_format_expiry_remaining(invite.expires, (uint64_t)now, exp_str, sizeof(exp_str));
+                        fprintf(stderr, "resuming saved host session (region %u, expires in %s)\n",
+                                (unsigned)invite.region, exp_str);
+                    }
+                } else if (choice == TC_SESSION_DELETE) {
+                    tc_delete_private_file(state_path);
+                }
+            } else if (!o.state_file) {
+                tc_delete_private_file(state_path);
+            }
+            if (saved) { tc_saved_host_state_clear(saved); free(saved); }
+        }
+        if (!resumed) {
+            invite.region = o.region;
+            invite.expires = (uint64_t)now + 7u * 24u * 60u * 60u;
+            randombytes_buf(invite.admission_secret, sizeof(invite.admission_secret));
+            randombytes_buf(derp_priv, sizeof(derp_priv));
+            tc_saved_host_state *hs = calloc(1, sizeof(*hs));
+            if (!hs) goto finish;
+            ctx = tc_relay_tls_host_ex(invite.host_cert_pin, hs->tls_ed25519_seed,
+                                       hs->tls_cert_der, sizeof(hs->tls_cert_der), &hs->tls_cert_der_len);
+            if (ctx && state_path[0]) {
+                hs->region = invite.region;
+                hs->expires = invite.expires;
+                memcpy(hs->admission_secret, invite.admission_secret, 32u);
+                memcpy(hs->derp_priv, derp_priv, 32u);
+                (void)snprintf(hs->relay_map, sizeof(hs->relay_map), "%s", map_buf);
+                (void)snprintf(hs->relay_ca, sizeof(hs->relay_ca), "%s", ca_buf);
+                hs->relay_only = o.relay_only;
+                hs->p2p_lan = o.p2p_lan;
+                (void)tc_save_host_state(state_path, hs);
+            }
+            tc_saved_host_state_clear(hs);
+            free(hs);
+        }
+    } else {
+        if (!o.no_save) {
+            if (o.session_file) (void)snprintf(session_path, sizeof(session_path), "%s", o.session_file);
+            else if (is_tty) (void)tc_default_session_path("client-session", session_path, sizeof(session_path));
+        }
+        int resumed_client = 0;
+        if (session_path[0] && !o.invite_file) {
+            tc_saved_client_session *saved = calloc(1, sizeof(*saved));
+            tc_relay_invite s_inv = {0};
+            uint8_t s_rk[TC_ROOM_KEY_BYTES] = {0};
+            int s_has_rk = 0;
+            if (saved && tc_load_client_session(session_path, (uint64_t)now, saved, &s_inv, s_rk, &s_has_rk) == 0) {
+                int choice = TC_SESSION_USE;
+                if (is_tty) {
+                    char exp_str[32], summary[192];
+                    tc_format_expiry_remaining(s_inv.expires, (uint64_t)now, exp_str, sizeof(exp_str));
+                    (void)snprintf(summary, sizeof(summary),
+                                   "Saved session found: nick=%s, region=%u, mode=%s, expires in %s",
+                                   saved->nick, (unsigned)s_inv.region,
+                                   s_has_rk ? "room-key" : "manual /verify", exp_str);
+                    choice = prompt_saved_session_choice(
+                        summary, "Join saved session or start new? [Enter = rejoin saved, 'n' = new session, 'd' = delete saved]: ");
+                }
+                if (choice == TC_SESSION_USE) {
+                    invite = s_inv;
+                    memcpy(room_key, s_rk, TC_ROOM_KEY_BYTES);
+                    has_room_key = s_has_rk;
+                    memcpy(bare_invite, saved->invite, TC_RELAY_INVITE_CHARS);
+                    bare_invite[TC_RELAY_INVITE_CHARS] = '\0';
+                    if (!o.set_nick) (void)snprintf(nick_buf, sizeof(nick_buf), "%s", saved->nick);
+                    if (!o.set_map && saved->relay_map[0]) (void)snprintf(map_buf, sizeof(map_buf), "%s", saved->relay_map);
+                    if (!o.set_ca && saved->relay_ca[0]) (void)snprintf(ca_buf, sizeof(ca_buf), "%s", saved->relay_ca);
+                    if (!o.set_identity && saved->identity_file[0]) (void)snprintf(id_buf, sizeof(id_buf), "%s", saved->identity_file);
+                    if (!o.set_trusted && saved->trusted_peers[0]) (void)snprintf(tp_buf, sizeof(tp_buf), "%s", saved->trusted_peers);
+                    if (!o.set_relay_only) o.relay_only = saved->relay_only;
+                    if (!o.set_p2p_lan) o.p2p_lan = saved->p2p_lan;
+                    resumed_client = 1;
+                } else if (choice == TC_SESSION_DELETE) {
+                    tc_delete_private_file(session_path);
+                }
+            } else if (!o.session_file) {
+                tc_delete_private_file(session_path);
+            }
+            OPENSSL_cleanse(&s_inv, sizeof(s_inv));
+            OPENSSL_cleanse(s_rk, sizeof(s_rk));
+            if (saved) { tc_saved_client_session_clear(saved); free(saved); }
+        }
+
+        if (o.nick) {
+            (void)snprintf(nick_buf, sizeof(nick_buf), "%s", o.nick);
+        } else if (!nick_buf[0] && prompt_visible_nick(nick_buf) != 0) {
+            rc = 2;
+            goto finish;
+        }
+        uint8_t seed[32];
+        int use_seed = 0;
+        if (id_buf[0]) {
+            if (tc_load_identity_seed(id_buf, seed, err, sizeof(err)) != 0) {
+                fprintf(stderr, "identity error: %s\n", err);
+                goto finish;
+            }
+            use_seed = 1;
+        }
+        int id_rc = tc_local_identity_init(&local_id, use_seed ? seed : NULL);
+        OPENSSL_cleanse(seed, sizeof(seed));
+        if (id_rc != 0) {
+            fprintf(stderr, "failed to initialize PQ identity\n");
+            goto finish;
+        }
+        has_local_id = 1;
+        if (tp_buf[0]) {
+            if (tc_load_trusted_peers(tp_buf, &trusted, err, sizeof(err)) != 0) {
+                fprintf(stderr, "trusted peers error: %s\n", err);
+                goto finish;
+            }
+        }
+
+        if (!resumed_client) {
+            if (o.invite_file) {
+                uint8_t raw[512];
+                size_t rlen = 0, len = 0;
+                if (tc_read_secret_file(o.invite_file, raw, sizeof(raw), &rlen, 0, err, sizeof(err)) != 0) {
+                    fprintf(stderr, "could not read invite file: %s\n", err);
+                    goto finish;
+                }
+                for (size_t i = 0; i < rlen; i++) {
+                    if (is_ascii_space(raw[i])) continue;
+                    if (len >= TC_RELAY_INVITE_INPUT_MAX) { len = TC_RELAY_INVITE_INPUT_MAX + 1u; break; }
+                    token[len++] = (char)raw[i];
+                }
+                OPENSSL_cleanse(raw, sizeof(raw));
+                token[len <= TC_RELAY_INVITE_INPUT_MAX ? len : TC_RELAY_INVITE_INPUT_MAX] = '\0';
+                if (len > TC_RELAY_INVITE_INPUT_MAX ||
+                    tc_invite_parse_with_room_key(token, (uint64_t)now, &invite, room_key, &has_room_key) != 0) {
+                    fprintf(stderr, "invalid or expired relay invite\n");
+                    goto finish;
+                }
+                memcpy(bare_invite, token, TC_RELAY_INVITE_CHARS);
+                bare_invite[TC_RELAY_INVITE_CHARS] = '\0';
+            } else {
+                int parsed = 0;
+                for (int attempt = 1; attempt <= 3 && !g_stop; attempt++) {
+                    size_t len = 0;
+                    memset(token, 0, sizeof(token));
+                    if (read_hidden_ex("Private relay invite (hidden): ", (uint8_t *)token, TC_RELAY_INVITE_INPUT_MAX, &len, 1) == 0) {
+                        token[len] = '\0';
+                        if (tc_invite_parse_with_room_key(token, (uint64_t)time(NULL), &invite, room_key, &has_room_key) == 0) {
+                            memcpy(bare_invite, token, TC_RELAY_INVITE_CHARS);
+                            bare_invite[TC_RELAY_INVITE_CHARS] = '\0';
+                            parsed = 1;
+                            break;
+                        }
+                    }
+                    OPENSSL_cleanse(token, sizeof(token));
+                    if (g_stop) break;
+                    if (attempt < 3) {
+                        fprintf(stderr, "invalid or expired invite (expected tc4. token or tc4.<invite>#<room_key>) - try again (%d left)\n", 3 - attempt);
+                    }
+                }
+                if (!parsed) { fprintf(stderr, "invalid or expired relay invite\n"); goto finish; }
+            }
+            OPENSSL_cleanse(token, sizeof(token));
+            if (!has_room_key && prompt_room_key(room_key, &has_room_key, &generated_room_key) != 0) {
+                fprintf(stderr, "invalid room key selection\n");
+                goto finish;
+            }
+        }
         ctx = tc_relay_tls_join(invite.host_cert_pin);
     }
+
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) goto finish;
+    curl_inited = 1;
 
     if (!ctx || cli_read_password(o.password_file, "Room join password (hidden): ", join_pw, &join_len) != 0) {
         fprintf(stderr, "password must be at least 16 characters and supplied in a protected file or terminal\n");
         goto finish;
     }
 
+    const char *ca_arg = ca_buf[0] ? ca_buf : NULL;
+
     if (host) {
         for (size_t i = 0; i < TC_MAX_CLIENTS; i++) srv.clients[i].fd = -1;
         randombytes_buf(srv.auth_key, sizeof(srv.auth_key));
         if (hmac_tag(srv.auth_key, join_pw, join_len, srv.auth_tag) != 0) goto finish;
         OPENSSL_cleanse(join_pw, sizeof(join_pw));
-    }
 
-    if (tc_relay_map_https(o.map, o.ca, invite.region, &ep) != 0) {
-        fprintf(stderr, "could not resolve relay region in trusted map\n");
-        goto finish;
-    }
-    (void)snprintf(port, sizeof(port), "%u", (unsigned)ep.port);
-    if (tc_derp_open(&derp, ep.host, port, o.ca) != 0) {
-        fprintf(stderr, "could not connect to verified DERP relay\n");
-        goto finish;
-    }
-    if (host && tc_derp_key(derp, invite.host_key) != 0) goto finish;
-    if (tc_relay_mux_start(&mux, derp, &invite, &ep, host, o.relay_only, o.p2p_lan) != 0) goto finish;
-    derp = NULL;
-    fprintf(stderr, "DERP relay region %u at %s\n", (unsigned)invite.region, ep.host);
-
-    if (host) {
-        if (tc_invite_encode(&invite, (uint64_t)now, token) != 0) goto finish;
-        puts(token); fflush(stdout);
-        OPENSSL_cleanse(token, sizeof(token));
-        rc = run_server_loop(&srv, ctx, mux);
+        int printed_invite = 0;
+        int64_t backoff_ms = 500;
+        while (!g_stop) {
+            if (time(NULL) >= (time_t)invite.expires) {
+                fprintf(stderr, "host invite expired; shutting down\n");
+                rc = 0;
+                break;
+            }
+            if (tc_relay_map_https(map_buf, ca_arg, invite.region, &ep) == 0) {
+                (void)snprintf(port, sizeof(port), "%u", (unsigned)ep.port);
+                if (tc_derp_open_with_key(&derp, ep.host, port, ca_arg, derp_priv) == 0) {
+                    if (tc_derp_key(derp, invite.host_key) == 0 &&
+                        tc_relay_mux_start(&mux, derp, &invite, &ep, 1, o.relay_only, o.p2p_lan) == 0) {
+                        derp = NULL;
+                        backoff_ms = 500;
+                        if (!printed_invite) {
+                            fprintf(stderr, "DERP relay region %u at %s\n", (unsigned)invite.region, ep.host);
+                            if (tc_invite_encode(&invite, (uint64_t)time(NULL), token) != 0) goto finish;
+                            puts(token); fflush(stdout);
+                            OPENSSL_cleanse(token, sizeof(token));
+                            printed_invite = 1;
+                        } else {
+                            fprintf(stderr, "DERP reconnected region %u at %s (same tc4. invite active)\n",
+                                    (unsigned)invite.region, ep.host);
+                        }
+                        int s_rc = run_server_loop(&srv, ctx, mux);
+                        tc_relay_mux_stop(mux);
+                        mux = NULL;
+                        if (g_stop || s_rc == 0) { rc = 0; break; }
+                    } else {
+                        if (derp) { tc_derp_close(derp); derp = NULL; }
+                    }
+                }
+            }
+            if (!printed_invite) {
+                fprintf(stderr, "could not connect to verified DERP relay\n");
+                goto finish;
+            }
+            if (g_stop) { rc = 0; break; }
+            fprintf(stderr, "DERP connection lost — reconnecting in %lldms...\n", (long long)backoff_ms);
+            sleep_interruptible_ms(backoff_ms);
+            backoff_ms *= 2;
+            if (backoff_ms > 15000) backoff_ms = 15000;
+        }
     } else {
         fprintf(stderr, "local identity key: ");
         for (size_t i = 0; i < 32u; i++) fprintf(stderr, "%02x", (unsigned)local_id.id_pub[i]);
         fprintf(stderr, "\n");
-        int fd = -1;
-        if (tc_relay_mux_accept(mux, &fd, NULL, 20000) != 0) {
-            fprintf(stderr, "invite host was not found on relay\n");
-            goto finish;
-        }
-        if (set_nonblock(fd) != 0) { close(fd); goto finish; }
-        rc = run_client_fd(fd, ctx, nick_buf, join_pw, join_len, &local_id, &trusted, mux, invite.host_key);
+        client_conn_cfg ccfg;
+        memset(&ccfg, 0, sizeof(ccfg));
+        ccfg.map = map_buf;
+        ccfg.ca = ca_arg;
+        ccfg.invite = &invite;
+        ccfg.relay_only = o.relay_only;
+        ccfg.p2p_lan = o.p2p_lan;
+        ccfg.session_save_path = (!o.no_save && session_path[0]) ? session_path : NULL;
+        ccfg.identity_file = id_buf[0] ? id_buf : NULL;
+        ccfg.trusted_peers = tp_buf[0] ? tp_buf : NULL;
+        rc = run_client_session(&ccfg, ctx, nick_buf, join_pw, join_len, &local_id, &trusted,
+                                has_room_key ? room_key : NULL, bare_invite, generated_room_key);
         ctx = NULL;
     }
 
@@ -1112,10 +1595,13 @@ finish:
     if (has_local_id) tc_local_identity_clear(&local_id);
     OPENSSL_cleanse(srv.auth_key, sizeof(srv.auth_key));
     OPENSSL_cleanse(srv.auth_tag, sizeof(srv.auth_tag));
+    OPENSSL_cleanse(derp_priv, sizeof(derp_priv));
     OPENSSL_cleanse(join_pw, sizeof(join_pw));
+    OPENSSL_cleanse(room_key, sizeof(room_key));
+    OPENSSL_cleanse(bare_invite, sizeof(bare_invite));
     OPENSSL_cleanse(token, sizeof(token));
     OPENSSL_cleanse(&invite, sizeof(invite));
-    curl_global_cleanup();
+    if (curl_inited) curl_global_cleanup();
     return rc;
 }
 
@@ -1147,8 +1633,8 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "join") == 0) return run_relay_cli(argc, argv, 0);
 
     fprintf(stderr, "Usage:\n"
-                    "  secure-pq-chat-c host [--password-file path] [--region id] [--relay-only] [--p2p-lan]\n"
-                    "  secure-pq-chat-c join --nick <name> [--invite-file path] [--password-file path] [--identity-file path] [--trusted-peers path] [--relay-only] [--p2p-lan]\n"
+                    "  secure-pq-chat-c host [--password-file path] [--region id] [--state-file path] [--no-save] [--relay-only] [--p2p-lan]\n"
+                    "  secure-pq-chat-c join --nick <name> [--invite-file path] [--password-file path] [--session-file path] [--no-save] [--identity-file path] [--trusted-peers path] [--relay-only] [--p2p-lan]\n"
                     "  secure-pq-chat-c keygen-id <path>\n");
     return 2;
 }

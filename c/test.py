@@ -67,14 +67,16 @@ with tempfile.TemporaryDirectory(prefix="tailcat-c-v4-test.") as tmp:
     assert rc.returncode == 0, rc.stderr
     assert run([str(inv_bin)]).returncode == 0
 
-    # 5. compile & run C TUI line-editing, history, and focus-notification unit test
+    # 5. compile & run C TUI line-editing, history, focus, room-key, and session unit test
     tui_test_c = d / "tui_unit_test.c"
     tui_test_c.write_text(r'''
 #include "tui.h"
+#include "session.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static void feed(tc_client_ui *ui, const char *s, int *stop, int *eof) {
     tc_ui_feed_tty(ui, (const uint8_t *)s, strlen(s), stop, eof);
@@ -84,7 +86,7 @@ int main(void) {
     tc_client_ui *ui = calloc(1, sizeof(*ui));
     assert(ui != NULL);
     uint8_t my_id[TC_PEER_ID_LEN] = {1,2,3,4,5,6,7,8};
-    tc_ui_init(ui, "alice", my_id, NULL, NULL, NULL, NULL);
+    tc_ui_init(ui, "alice", my_id, NULL, NULL, NULL, NULL, NULL, NULL);
 
     int stop = 0, eof = 0;
     /* Basic typing + left arrow + middle insert */
@@ -154,6 +156,83 @@ int main(void) {
 
     tc_ui_cleanup(ui);
     free(ui);
+
+    /* Room-key handshake, HMAC proofs, fail-closed negative tests, keyed chan_id */
+    tc_local_identity id_a, id_b;
+    assert(tc_local_identity_init(&id_a, NULL) == 0);
+    assert(tc_local_identity_init(&id_b, NULL) == 0);
+    uint8_t raw_a[TC_PREKEY_BUNDLE_LEN], raw_b[TC_PREKEY_BUNDLE_LEN];
+    tc_local_identity_encode_bundle(&id_a, raw_a);
+    tc_local_identity_encode_bundle(&id_b, raw_b);
+    tc_peer_bundle ba, bb;
+    assert(tc_parse_verify_prekey_bundle(raw_a, sizeof(raw_a), &ba) == 0);
+    assert(tc_parse_verify_prekey_bundle(raw_b, sizeof(raw_b), &bb) == 0);
+
+    uint8_t pid_a[TC_PEER_ID_LEN] = {0x99,1,2,3,4,5,6,7};
+    uint8_t pid_b[TC_PEER_ID_LEN] = {0x11,1,2,3,4,5,6,7};
+    uint8_t rk[TC_ROOM_KEY_BYTES], wrong_rk[TC_ROOM_KEY_BYTES];
+    for (size_t i = 0; i < TC_ROOM_KEY_BYTES; i++) { rk[i] = (uint8_t)(i + 1u); wrong_rk[i] = (uint8_t)(i + 2u); }
+
+    uint8_t cid0[TC_CHAN_ID_LEN], cid1[TC_CHAN_ID_LEN], cid2[TC_CHAN_ID_LEN], cid3[TC_CHAN_ID_LEN];
+    tc_compute_channel_id("#general", cid0);
+    tc_compute_channel_id_keyed("#general", rk, cid1);
+    tc_compute_channel_id_keyed("#General", rk, cid2);
+    tc_compute_channel_id_keyed("#general", wrong_rk, cid3);
+    assert(memcmp(cid0, cid1, TC_CHAN_ID_LEN) != 0);
+    assert(memcmp(cid1, cid2, TC_CHAN_ID_LEN) == 0);
+    assert(memcmp(cid1, cid3, TC_CHAN_ID_LEN) != 0);
+
+    tc_pair_session sa, sb, sw;
+    memset(&sa, 0, sizeof(sa)); memset(&sb, 0, sizeof(sb)); memset(&sw, 0, sizeof(sw));
+    uint8_t init_m[TC_PAIR_INIT_LEN], ack_m[TC_PAIR_ACK_RK_LEN], conf_m[TC_PAIR_CONFIRM_RK_LEN];
+    size_t ack_l = 0, conf_l = 0;
+    assert(tc_pair_initiate(&sa, &id_a, pid_a, pid_b, &bb, rk, init_m) == 0);
+    assert(tc_pair_respond(&sw, &id_b, pid_b, pid_a, &ba, init_m, sizeof(init_m), wrong_rk, ack_m, sizeof(ack_m), &ack_l) != 0);
+    assert(tc_pair_respond(&sw, &id_b, pid_b, pid_a, &ba, init_m, sizeof(init_m), NULL, ack_m, sizeof(ack_m), &ack_l) != 0);
+    assert(tc_pair_respond(&sb, &id_b, pid_b, pid_a, &ba, init_m, sizeof(init_m), rk, ack_m, sizeof(ack_m), &ack_l) == 0);
+    assert(ack_l == TC_PAIR_ACK_RK_LEN);
+    /* Replay rejected */
+    assert(tc_pair_respond(&sw, &id_b, pid_b, pid_a, &ba, init_m, sizeof(init_m), rk, ack_m, sizeof(ack_m), &ack_l) != 0);
+    /* Downgrade rejected */
+    assert(tc_pair_finish_ack(&sa, ack_m, TC_PAIR_ACK_LEN, rk, conf_m, sizeof(conf_m), &conf_l) != 0);
+    assert(tc_pair_finish_ack(&sa, ack_m, ack_l, NULL, conf_m, sizeof(conf_m), &conf_l) != 0);
+    assert(tc_pair_finish_ack(&sa, ack_m, ack_l, rk, conf_m, sizeof(conf_m), &conf_l) == 0);
+    assert(conf_l == TC_PAIR_CONFIRM_RK_LEN);
+    assert(tc_pair_finish_confirm(&sb, conf_m, conf_l, rk) == 0);
+    assert(memcmp(sa.sas, sb.sas, 8u) == 0);
+
+    /* Room member trust unlocks channels, keeps DM strictly gated */
+    sa.room_verified = 1; sb.room_verified = 1;
+    assert(tc_pair_can_channel(&sa) == 1 && tc_pair_can_dm(&sa) == 0);
+    sa.id_verified = 1;
+    assert(tc_pair_can_dm(&sa) == 1);
+
+    tc_pair_session_clear(&sa);
+    tc_pair_session_clear(&sb);
+    tc_local_identity_clear(&id_a);
+    tc_local_identity_clear(&id_b);
+
+    /* Session save/load 0600 unit test */
+    const char *wire = "tc4.BAAAKgAAAABlU_8QAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g";
+    tc_saved_client_session cs, cs_got;
+    memset(&cs, 0, sizeof(cs));
+    snprintf(cs.nick, sizeof(cs.nick), "alice");
+    assert(tc_invite_format_with_room_key(wire, rk, cs.invite) == 0);
+    snprintf(cs.relay_map, sizeof(cs.relay_map), "https://127.0.0.1:9999/derpmap.json");
+    cs.relay_only = 1;
+    const char *spath = getenv("TC_TEST_SESSION_PATH");
+    assert(spath != NULL && tc_save_client_session(spath, &cs) == 0);
+    struct stat sst;
+    assert(stat(spath, &sst) == 0 && (sst.st_mode & 0777) == 0600);
+    tc_relay_invite s_inv;
+    uint8_t s_rk[TC_ROOM_KEY_BYTES];
+    int s_has_rk = 0;
+    assert(tc_load_client_session(spath, 1700000000u, &cs_got, &s_inv, s_rk, &s_has_rk) == 0);
+    assert(strcmp(cs_got.nick, "alice") == 0 && s_has_rk == 1 && memcmp(s_rk, rk, TC_ROOM_KEY_BYTES) == 0 && cs_got.relay_only == 1);
+    assert(tc_load_client_session(spath, 1700003600u, &cs_got, &s_inv, s_rk, &s_has_rk) != 0);
+    assert(chmod(spath, 0644) == 0);
+    assert(tc_load_client_session(spath, 1700000000u, &cs_got, &s_inv, s_rk, &s_has_rk) != 0);
+    tc_delete_private_file(spath);
     return 0;
 }
 ''')
@@ -168,9 +247,11 @@ int main(void) {
         "-std=c17", "-Wall", "-Wextra", "-Wconversion", "-Werror",
         f"-I{c_dir}",
         str(tui_test_c), str(c_dir / "tui.c"), str(c_dir / "e2ee.c"), str(c_dir / "secret.c"),
+        str(c_dir / "relay_invite.c"), str(c_dir / "session.c"),
         "-o", str(tui_bin), *openssl_flags, *sodium_flags]
     rc2 = run(tui_cc)
     assert rc2.returncode == 0, rc2.stderr
-    assert run([str(tui_bin)]).returncode == 0
+    env = dict(os.environ, TC_TEST_SESSION_PATH=str(d / "cli.session"))
+    assert run([str(tui_bin)], env=env).returncode == 0
 
 print("C v4 unit & fail-closed checks passed: keygen-id, no-OS-nick gate, 0600 enforcement, tc4 invite vectors, TUI editing & focus.")

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
@@ -53,6 +54,10 @@ type relayDERPLink struct {
 }
 
 func openRelayDERP(ctx context.Context, address string, tlsConfig *tls.Config) (*relayDERPLink, error) {
+	return openRelayDERPWithKey(ctx, address, tlsConfig, nil)
+}
+
+func openRelayDERPWithKey(ctx context.Context, address string, tlsConfig *tls.Config, privKey *[32]byte) (*relayDERPLink, error) {
 	u, err := url.Parse(address)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		u.Path != "/derp" || u.Fragment != "" || u.RawQuery != "" {
@@ -123,7 +128,7 @@ func openRelayDERP(ctx context.Context, address string, tlsConfig *tls.Config) (
 	}
 
 	link := &relayDERPLink{conn: conn, br: br}
-	if err := link.handshake(); err != nil {
+	if err := link.handshake(privKey); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -167,7 +172,7 @@ func (d *relayDERPLink) writeFrameLocked(ftype byte, p1, p2 []byte) error {
 	return nil
 }
 
-func (d *relayDERPLink) handshake() error {
+func (d *relayDERPLink) handshake(privKey *[32]byte) error {
 	ftype, flen, err := d.readFrameHeader()
 	if err != nil || ftype != derpFrameServerKey || flen < 40 || flen > 4096 {
 		return errors.New("invalid DERP server key frame")
@@ -187,12 +192,25 @@ func (d *relayDERPLink) handshake() error {
 	var serverPub [32]byte
 	copy(serverPub[:], sk[8:40])
 
-	pub, priv, err := box.GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
+	var pub, priv [32]byte
 	defer zeroBytes(priv[:])
-	d.local = *pub
+	if privKey != nil {
+		priv = *privKey
+		k, kerr := ecdh.X25519().NewPrivateKey(priv[:])
+		if kerr != nil {
+			return kerr
+		}
+		copy(pub[:], k.PublicKey().Bytes())
+	} else {
+		genPub, genPriv, gerr := box.GenerateKey(rand.Reader)
+		if gerr != nil {
+			return gerr
+		}
+		pub = *genPub
+		priv = *genPriv
+		zeroBytes(genPriv[:])
+	}
+	d.local = pub
 
 	var nonce [derpNonceLen]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -202,7 +220,7 @@ func (d *relayDERPLink) handshake() error {
 	payload := make([]byte, 0, derpKeyLen+derpNonceLen+len(clientInfoJSON)+box.Overhead)
 	payload = append(payload, pub[:]...)
 	payload = append(payload, nonce[:]...)
-	payload = box.Seal(payload, []byte(clientInfoJSON), &nonce, &serverPub, priv)
+	payload = box.Seal(payload, []byte(clientInfoJSON), &nonce, &serverPub, &priv)
 
 	d.writeMu.Lock()
 	err = d.writeFrameLocked(derpFrameClientInfo, payload, nil)
@@ -222,7 +240,7 @@ func (d *relayDERPLink) handshake() error {
 	}
 	var srvNonce [derpNonceLen]byte
 	copy(srvNonce[:], ct[:derpNonceLen])
-	pt, ok := box.Open(nil, ct[derpNonceLen:], &srvNonce, &serverPub, priv)
+	pt, ok := box.Open(nil, ct[derpNonceLen:], &srvNonce, &serverPub, &priv)
 	zeroBytes(ct)
 	if !ok {
 		return errors.New("failed to verify DERP server info")

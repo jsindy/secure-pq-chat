@@ -14,9 +14,9 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
-#define MUX_SLOTS 16
-#define MUX_PENDING 4
-#define MUX_TOMBS 64
+#define MUX_SLOTS 32
+#define MUX_PENDING 32
+#define MUX_TOMBS 256
 #define MUX_TICK_MS 25U
 #define MUX_IDLE_MS 250
 #define MUX_DRAIN_MS 5000U
@@ -347,7 +347,7 @@ static void *mux_thread(void *arg) {
         if (pfds[1].revents & POLLNVAL) { m->derp_err = 1; break; }
         if ((pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) || buf_rdy) {
             uint8_t peer[32], pkt[2048];
-            for (int n = 0; n < 16 && !m->derp_err && !stop_req(m); n++) {
+            for (int n = 0; n < 32 && !m->derp_err && !stop_req(m); n++) {
                 size_t plen = 0; int rc;
                 if (n > 0 && tc_derp_buffered(m->derp) <= 0) break;
                 if ((rc = tc_derp_next(m->derp, peer, pkt, sizeof(pkt), &plen)) == 0) {

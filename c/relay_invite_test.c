@@ -14,6 +14,33 @@ int main(void) {
     if(!tc_invite_parse(wire,i.expires,&got)||!sodium_is_zero((const unsigned char *)&got,sizeof got))return 4;
     out[25]='!';if(!tc_invite_parse(out,1700000000,&got))return 5;
     memset(i.host_cert_pin,0,32);if(!tc_invite_encode(&i,1700000000,out))return 6;
+
+    /* Room-key invite fragment tests */
+    uint8_t rk[TC_ROOM_KEY_BYTES], got_rk[TC_ROOM_KEY_BYTES];
+    int has_rk = 0;
+    for(size_t n=0;n<TC_ROOM_KEY_BYTES;n++) rk[n]=(uint8_t)(n+100);
+    char share[TC_RELAY_INVITE_WITH_KEY_CHARS + 1];
+    if(tc_invite_format_with_room_key(wire, rk, share) != 0 || strlen(share) != TC_RELAY_INVITE_WITH_KEY_CHARS) return 7;
+    if(tc_invite_parse_with_room_key(share, 1700000000, &got, got_rk, &has_rk) != 0 ||
+       !has_rk || memcmp(got_rk, rk, TC_ROOM_KEY_BYTES) != 0 || got.region != 42) return 8;
+    if(tc_invite_parse_with_room_key(wire, 1700000000, &got, got_rk, &has_rk) != 0 ||
+       has_rk || !sodium_is_zero(got_rk, sizeof got_rk)) return 9;
+    /* Non-canonical trailing pad bits in 43rd base64url char must fail closed */
+    char bad_share[TC_RELAY_INVITE_WITH_KEY_CHARS + 4];
+    memcpy(bad_share, share, sizeof share);
+    bad_share[TC_RELAY_INVITE_WITH_KEY_CHARS - 1] = 'B';
+    if(tc_invite_parse_with_room_key(bad_share, 1700000000, &got, got_rk, &has_rk) == 0 ||
+       has_rk || !sodium_is_zero(got_rk, sizeof got_rk) || !sodium_is_zero((const unsigned char *)&got, sizeof got)) return 10;
+    /* All-zero room key must fail closed */
+    char zero_share[TC_RELAY_INVITE_WITH_KEY_CHARS + 1];
+    memcpy(zero_share, wire, TC_RELAY_INVITE_CHARS);
+    zero_share[TC_RELAY_INVITE_CHARS] = '#';
+    memset(zero_share + TC_RELAY_INVITE_CHARS + 1, 'A', TC_ROOM_KEY_CHARS);
+    zero_share[TC_RELAY_INVITE_WITH_KEY_CHARS] = '\0';
+    if(tc_invite_parse_with_room_key(zero_share, 1700000000, &got, got_rk, &has_rk) == 0) return 11;
+    /* Truncated / empty fragment must fail closed */
+    zero_share[TC_RELAY_INVITE_CHARS + 1] = '\0';
+    if(tc_invite_parse_with_room_key(zero_share, 1700000000, &got, got_rk, &has_rk) == 0) return 12;
     return 0;
 }
 

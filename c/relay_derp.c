@@ -475,7 +475,7 @@ static int write_frame(SSL *ssl, int fd, uint8_t ftype,
     return 0;
 }
 
-static int derp_handshake(tc_derp *c, int64_t deadline) {
+static int derp_handshake(tc_derp *c, const uint8_t *priv_key, int64_t deadline) {
     uint8_t ftype = 0;
     uint32_t flen = 0;
     if (read_frame_hdr(c->ssl, c->fd, &ftype, &flen, deadline) != 0 ||
@@ -499,7 +499,13 @@ static int derp_handshake(tc_derp *c, int64_t deadline) {
 
     uint8_t priv[TC_DERP_KEY_LEN];
     uint8_t nonce[TC_DERP_NONCE_LEN];
-    if (crypto_box_keypair(c->pub, priv) != 0) {
+    if (priv_key) {
+        memcpy(priv, priv_key, TC_DERP_KEY_LEN);
+        if (crypto_scalarmult_base(c->pub, priv) != 0) {
+            sodium_memzero(priv, sizeof(priv));
+            return -1;
+        }
+    } else if (crypto_box_keypair(c->pub, priv) != 0) {
         sodium_memzero(priv, sizeof(priv));
         return -1;
     }
@@ -559,6 +565,10 @@ static int derp_handshake(tc_derp *c, int64_t deadline) {
 }
 
 int tc_derp_open(tc_derp **out, const char *host, const char *port, const char *ca_file) {
+    return tc_derp_open_with_key(out, host, port, ca_file, NULL);
+}
+
+int tc_derp_open_with_key(tc_derp **out, const char *host, const char *port, const char *ca_file, const uint8_t *priv_key) {
     if (!out) {
         return -1;
     }
@@ -651,7 +661,7 @@ int tc_derp_open(tc_derp **out, const char *host, const char *port, const char *
     X509_free(peer_cert);
 
     if (http_upgrade_derp(c->ssl, c->fd, host, port, is_ipv6, deadline) != 0 ||
-        derp_handshake(c, deadline) != 0) {
+        derp_handshake(c, priv_key, deadline) != 0) {
         tc_derp_close(c);
         return -1;
     }

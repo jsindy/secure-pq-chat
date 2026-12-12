@@ -3,18 +3,24 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"time"
 )
 
 const (
-	relayInvitePrefix    = "tc4."
-	relayInviteVersion   = 4
-	relayInviteBytes     = 108
-	relayInviteChars     = len(relayInvitePrefix) + 144
-	relayInviteMaxFuture = uint64(7*24*60*60 + 300)
+	relayInvitePrefix        = "tc4."
+	relayInviteVersion       = 4
+	relayInviteBytes         = 108
+	relayInviteChars         = len(relayInvitePrefix) + 144
+	relayRoomKeyBytes        = 32
+	relayRoomKeyChars        = 43
+	relayInviteWithKeyChars  = relayInviteChars + 1 + relayRoomKeyChars
+	relayInviteInputMaxChars = 256
+	relayInviteMaxFuture     = uint64(7*24*60*60 + 300)
 )
 
 type relayInvite struct {
@@ -69,4 +75,58 @@ func parseRelayInvite(s string, now time.Time) (relayInvite, error) {
 		return relayInvite{}, bad
 	}
 	return i, nil
+}
+
+func encodeRoomKey(key [relayRoomKeyBytes]byte) string {
+	return base64.RawURLEncoding.EncodeToString(key[:])
+}
+
+func parseRoomKey(s string) ([relayRoomKeyBytes]byte, error) {
+	var key [relayRoomKeyBytes]byte
+	bad := errors.New("invalid room key")
+	if len(s) != relayRoomKeyChars {
+		return key, bad
+	}
+	var b [relayRoomKeyBytes]byte
+	defer zeroBytes(b[:])
+	n, err := base64.RawURLEncoding.Strict().Decode(b[:], []byte(s))
+	if err != nil || n != relayRoomKeyBytes {
+		return key, bad
+	}
+	var zero [relayRoomKeyBytes]byte
+	if subtle.ConstantTimeCompare(b[:], zero[:]) == 1 {
+		return key, bad
+	}
+	copy(key[:], b[:])
+	return key, nil
+}
+
+func parseRelayInviteWithRoomKey(s string, now time.Time) (inv relayInvite, roomKey [relayRoomKeyBytes]byte, hasRoomKey bool, err error) {
+	bad := errors.New("invalid or expired relay invite")
+	idx := strings.IndexByte(s, '#')
+	if idx < 0 {
+		inv, err = parseRelayInvite(s, now)
+		return inv, roomKey, false, err
+	}
+	bare := s[:idx]
+	frag := s[idx+1:]
+	inv, err = parseRelayInvite(bare, now)
+	if err != nil {
+		return relayInvite{}, [relayRoomKeyBytes]byte{}, false, bad
+	}
+	roomKey, err = parseRoomKey(frag)
+	if err != nil {
+		zeroBytes(inv.AdmissionSecret[:])
+		return relayInvite{}, [relayRoomKeyBytes]byte{}, false, bad
+	}
+	return inv, roomKey, true, nil
+}
+
+func formatRelayInviteWithRoomKey(bareInvite []byte, roomKey [relayRoomKeyBytes]byte) []byte {
+	enc := encodeRoomKey(roomKey)
+	out := make([]byte, len(bareInvite)+1+len(enc))
+	copy(out, bareInvite)
+	out[len(bareInvite)] = '#'
+	copy(out[len(bareInvite)+1:], enc)
+	return out
 }

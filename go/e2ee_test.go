@@ -48,15 +48,15 @@ func TestPrekeyBundleAndPairwiseHardGate(t *testing.T) {
 	defer sessA.Clear()
 	defer sessB.Clear()
 
-	initMsg, err := sessA.initiate(idA, peerA, peerB, bB)
+	initMsg, err := sessA.initiate(idA, peerA, peerB, bB, nil)
 	if err != nil {
 		t.Fatalf("initiate failed: %v", err)
 	}
-	ackMsg, err := sessB.respond(idB, peerB, peerA, bA, initMsg)
+	ackMsg, err := sessB.respond(idB, peerB, peerA, bA, initMsg, nil)
 	if err != nil {
 		t.Fatalf("respond failed: %v", err)
 	}
-	confirmMsg, err := sessA.finishAck(ackMsg)
+	confirmMsg, err := sessA.finishAck(ackMsg, nil)
 	if err != nil {
 		t.Fatalf("finishAck failed: %v", err)
 	}
@@ -73,27 +73,27 @@ func TestPrekeyBundleAndPairwiseHardGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sessA2 pairSession
-	init2, err := sessA2.initiate(idA, peerA, peerB, bBad)
+	init2, err := sessA2.initiate(idA, peerA, peerB, bBad, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ack2, err := sessBad.respond(idBad, peerB, peerA, bA, init2)
+	ack2, err := sessBad.respond(idBad, peerB, peerA, bA, init2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	confirm2, err := sessA2.finishAck(ack2)
+	confirm2, err := sessA2.finishAck(ack2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	badConfirm := append([]byte(nil), confirm2...)
 	badConfirm[0] ^= 0x01
-	if err := sessBad.finishConfirm(badConfirm); err == nil {
+	if err := sessBad.finishConfirm(badConfirm, nil); err == nil {
 		t.Fatal("tampered PAIR_CONFIRM commitment accepted")
 	}
 	sessA2.Clear()
 	sessBad.Clear()
 
-	if err := sessB.finishConfirm(confirmMsg); err != nil {
+	if err := sessB.finishConfirm(confirmMsg, nil); err != nil {
 		t.Fatalf("finishConfirm failed: %v", err)
 	}
 
@@ -109,22 +109,22 @@ func TestPrekeyBundleAndPairwiseHardGate(t *testing.T) {
 	}
 
 	// Replay of PAIR_INIT on active session OR on a fresh session sharing localIdentity must fail closed.
-	if _, err := sessB.respond(idB, peerB, peerA, bA, initMsg); err == nil {
+	if _, err := sessB.respond(idB, peerB, peerA, bA, initMsg, nil); err == nil {
 		t.Fatal("replayed PAIR_INIT accepted on active session")
 	}
 	var sessB2 pairSession
-	if _, err := sessB2.respond(idB, peerB, peerA, bA, initMsg); err == nil {
+	if _, err := sessB2.respond(idB, peerB, peerA, bA, initMsg, nil); err == nil {
 		t.Fatal("replayed PAIR_INIT accepted on fresh session with same localIdentity")
 	}
 
 	// UINT64_MAX sequence must fail closed immediately (no wraparound loop).
-	sessA.verified = true
-	sessB.verified = true
+	sessA.idVerified = true
+	sessB.idVerified = true
 	if _, err := sessB.decryptPair(math.MaxUint64, make([]byte, 128+e2eeGCMTagLen)); err == nil {
 		t.Fatal("UINT64_MAX pairwise seq accepted")
 	}
-	sessA.verified = false
-	sessB.verified = false
+	sessA.idVerified = false
+	sessB.idVerified = false
 
 	// Hard gate: unverified sessions MUST refuse encrypt and decrypt.
 	if _, _, err := sessA.encryptPair([]byte{innerHello, 3, 'b', 'o', 'b'}); err == nil {
@@ -135,8 +135,8 @@ func TestPrekeyBundleAndPairwiseHardGate(t *testing.T) {
 	}
 
 	// After independent verification, ratcheted encrypt/decrypt works and replays fail closed.
-	sessA.verified = true
-	sessB.verified = true
+	sessA.idVerified = true
+	sessB.idVerified = true
 
 	seq1, ct1, err := sessA.encryptPair([]byte{innerDMText, 'h', 'i'})
 	if err != nil {
@@ -298,5 +298,150 @@ func TestSeenTHRingEviction(t *testing.T) {
 	// Oldest evicted entry can be re-inserted cleanly without permanent lockout.
 	if err := id.recordTH(first); err != nil {
 		t.Fatalf("evicted transcript not cleared from ring: %v", err)
+	}
+}
+
+func TestRoomKeyHandshakeProofsAndKeyedChannelID(t *testing.T) {
+	idA, err := newLocalIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idA.Clear()
+	idB, err := newLocalIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idB.Clear()
+
+	bA, err := parseAndVerifyPrekeyBundle(idA.EncodePrekeyBundle())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bB, err := parseAndVerifyPrekeyBundle(idB.EncodePrekeyBundle())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerA := [e2eePeerIDLen]byte{0x99, 1, 2, 3, 4, 5, 6, 7}
+	peerB := [e2eePeerIDLen]byte{0x11, 1, 2, 3, 4, 5, 6, 7}
+
+	var rk, wrongRK [32]byte
+	for i := range rk {
+		rk[i] = byte(i + 1)
+		wrongRK[i] = byte(i + 2)
+	}
+
+	// Keyed channel IDs differ from unkeyed and across different keys, and are case-insensitive.
+	cidUnkeyed := computeChannelID("#general")
+	cidRK := computeChannelIDWithKey("#general", &rk)
+	cidRKUpper := computeChannelIDWithKey("#General", &rk)
+	cidWrongRK := computeChannelIDWithKey("#general", &wrongRK)
+	if cidRK == cidUnkeyed || cidRK == cidWrongRK || cidRK != cidRKUpper {
+		t.Fatal("keyed channel ID derivation mismatch")
+	}
+
+	// Happy path with matching room key.
+	var sessA, sessB pairSession
+	defer sessA.Clear()
+	defer sessB.Clear()
+	initMsg, err := sessA.initiate(idA, peerA, peerB, bB, &rk)
+	if err != nil || len(initMsg) != e2eePairInitLen {
+		t.Fatalf("room-key initiate failed: err=%v len=%d", err, len(initMsg))
+	}
+	// Wrong room key on responder must fail closed.
+	var sessWrong pairSession
+	if _, err := sessWrong.respond(idB, peerB, peerA, bA, initMsg, &wrongRK); err == nil {
+		t.Fatal("responder accepted PAIR_INIT_RK with wrong room key")
+	}
+	// Downgrade (nil roomKey on responder) must fail closed.
+	if _, err := sessWrong.respond(idB, peerB, peerA, bA, initMsg, nil); err == nil {
+		t.Fatal("classic responder accepted PAIR_INIT_RK")
+	}
+	ackMsg, err := sessB.respond(idB, peerB, peerA, bA, initMsg, &rk)
+	if err != nil || len(ackMsg) != e2eePairAckRKLen {
+		t.Fatalf("room-key respond failed: err=%v len=%d", err, len(ackMsg))
+	}
+	// Replay of PAIR_INIT_RK must fail closed.
+	var sessReplay pairSession
+	if _, err := sessReplay.respond(idB, peerB, peerA, bA, initMsg, &rk); err == nil {
+		t.Fatal("replayed PAIR_INIT_RK accepted")
+	}
+	// Downgrade / mode mismatch on finishAck must fail closed.
+	if _, err := sessA.finishAck(ackMsg[:e2eePairAckLen], &rk); err == nil {
+		t.Fatal("truncated classic PAIR_ACK accepted in room-key mode")
+	}
+	if _, err := sessA.finishAck(ackMsg, nil); err == nil {
+		t.Fatal("nil room key accepted on room-key initiator")
+	}
+
+	// Tampered proof_resp must fail closed and clear initiator session.
+	var sessATamp, sessBTamp pairSession
+	initT, err := sessATamp.initiate(idA, peerA, peerB, bB, &rk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackT, err := sessBTamp.respond(idB, peerB, peerA, bA, initT, &rk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badAck := append([]byte(nil), ackT...)
+	badAck[len(badAck)-1] ^= 0x80
+	if _, err := sessATamp.finishAck(badAck, &rk); err == nil {
+		t.Fatal("tampered proof_resp accepted")
+	}
+	if sessATamp.state != pairStateNone {
+		t.Fatal("initiator session not cleared on proof_resp failure")
+	}
+	sessBTamp.Clear()
+
+	confirmMsg, err := sessA.finishAck(ackMsg, &rk)
+	if err != nil || len(confirmMsg) != e2eePairConfirmRKLen {
+		t.Fatalf("room-key finishAck failed: err=%v len=%d", err, len(confirmMsg))
+	}
+
+	// Tampered proof_init must fail closed and clear responder session.
+	var sessATamp2, sessBTamp2 pairSession
+	initT2, err := sessATamp2.initiate(idA, peerA, peerB, bB, &rk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackT2, err := sessBTamp2.respond(idB, peerB, peerA, bA, initT2, &rk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	confT2, err := sessATamp2.finishAck(ackT2, &rk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badConf := append([]byte(nil), confT2...)
+	badConf[len(badConf)-1] ^= 0x01
+	if err := sessBTamp2.finishConfirm(badConf, &rk); err == nil {
+		t.Fatal("tampered proof_init accepted")
+	}
+	if sessBTamp2.state != pairStateNone {
+		t.Fatal("responder session not cleared on proof_init failure")
+	}
+	sessATamp2.Clear()
+
+	if err := sessB.finishConfirm(confirmMsg, &rk); err != nil {
+		t.Fatalf("room-key finishConfirm failed: %v", err)
+	}
+	if sessA.sas != sessB.sas {
+		t.Fatalf("room-key SAS mismatch: %x vs %x", sessA.sas, sessB.sas)
+	}
+
+	// Room-member trust unlocks channels/pairwise messaging, while DM remains gated until idVerified.
+	sessA.roomVerified = true
+	sessB.roomVerified = true
+	if !sessA.canChannel() || sessA.canDM() {
+		t.Fatal("expected canChannel=true and canDM=false for roomVerified peer")
+	}
+	seq, ct, err := sessA.encryptPair([]byte{innerHello, 5, 'a', 'l', 'i', 'c', 'e'})
+	if err != nil {
+		t.Fatalf("encryptPair failed for roomVerified peer: %v", err)
+	}
+	pt, err := sessB.decryptPair(seq, ct)
+	if err != nil || !bytes.Equal(pt, []byte{innerHello, 5, 'a', 'l', 'i', 'c', 'e'}) {
+		t.Fatalf("decryptPair failed for roomVerified peer: %v %x", err, pt)
 	}
 }

@@ -12,9 +12,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/term"
 )
 
 func relayReadPassword(ctx context.Context, path, prompt, label string, minLen int) ([]byte, error) {
@@ -50,39 +53,108 @@ func relayReadPassword(ctx context.Context, path, prompt, label string, minLen i
 	return nil, lastErr
 }
 
-func relayReadInvite(ctx context.Context, path string) (relayInvite, error) {
+func relayReadInvite(ctx context.Context, path string) (relayInvite, []byte, [relayRoomKeyBytes]byte, bool, error) {
 	if path != "" {
 		raw, err := readProtectedSecretFile(path, 512)
 		if err != nil {
-			return relayInvite{}, err
+			return relayInvite{}, nil, [relayRoomKeyBytes]byte{}, false, err
 		}
 		clean := stripAllWhitespace(raw)
 		zeroBytes(raw)
-		inv, err := parseRelayInvite(string(clean), time.Now())
+		inv, rk, hasRK, err := parseRelayInviteWithRoomKey(string(clean), time.Now())
+		var bare []byte
+		if err == nil && len(clean) >= relayInviteChars {
+			bare = append([]byte(nil), clean[:relayInviteChars]...)
+		}
 		zeroBytes(clean)
-		return inv, err
+		return inv, bare, rk, hasRK, err
 	}
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
-		raw, err := readHiddenTTY(ctx, "Private relay invite (hidden): ", relayInviteChars, true)
+		raw, err := readHiddenTTY(ctx, "Private relay invite (hidden): ", relayInviteInputMaxChars, true)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
-				return relayInvite{}, err
+				return relayInvite{}, nil, [relayRoomKeyBytes]byte{}, false, err
 			}
 			lastErr = err
 		} else {
-			inv, perr := parseRelayInvite(string(raw), time.Now())
+			inv, rk, hasRK, perr := parseRelayInviteWithRoomKey(string(raw), time.Now())
+			var bare []byte
+			if perr == nil && len(raw) >= relayInviteChars {
+				bare = append([]byte(nil), raw[:relayInviteChars]...)
+			}
 			zeroBytes(raw)
 			if perr == nil {
-				return inv, nil
+				return inv, bare, rk, hasRK, nil
 			}
 			lastErr = perr
 		}
 		if attempt < 3 {
-			fmt.Fprintf(os.Stderr, "invalid or expired invite (expected tc4. token) - try again (%d left)\n", 3-attempt)
+			fmt.Fprintf(os.Stderr, "invalid or expired invite (expected tc4. token or tc4.<invite>#<room_key>) - try again (%d left)\n", 3-attempt)
 		}
 	}
-	return relayInvite{}, lastErr
+	return relayInvite{}, nil, [relayRoomKeyBytes]byte{}, false, lastErr
+}
+
+func relayPromptRoomKey(ctx context.Context) ([relayRoomKeyBytes]byte, bool, bool, error) {
+	var rk [relayRoomKeyBytes]byte
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return rk, false, false, nil
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		if ctx.Err() != nil {
+			return rk, false, false, ctx.Err()
+		}
+		fmt.Fprint(os.Stderr, "Room key? [Enter = generate new, 'none' = manual /verify]: ")
+		var line [128]byte
+		n := 0
+		overflow := false
+		var b [1]byte
+		for {
+			rn, err := os.Stdin.Read(b[:])
+			if err != nil || rn != 1 {
+				if ctx.Err() != nil {
+					zeroBytes(line[:])
+					return rk, false, false, ctx.Err()
+				}
+				break
+			}
+			if b[0] == '\n' {
+				break
+			}
+			if n < len(line) {
+				line[n] = b[0]
+				n++
+			} else {
+				overflow = true
+			}
+		}
+		trimmed := strings.TrimSpace(string(line[:n]))
+		zeroBytes(line[:])
+		if overflow {
+			if attempt < 3 {
+				fmt.Fprintf(os.Stderr, "invalid choice (press Enter for new room key, or type 'none') - try again (%d left)\n", 3-attempt)
+			}
+			continue
+		}
+		if trimmed == "" {
+			if _, err := rand.Read(rk[:]); err != nil {
+				return [relayRoomKeyBytes]byte{}, false, false, err
+			}
+			return rk, true, true, nil
+		}
+		if strings.EqualFold(trimmed, "none") {
+			return [relayRoomKeyBytes]byte{}, false, false, nil
+		}
+		cand := strings.TrimPrefix(trimmed, "#")
+		if parsed, err := parseRoomKey(cand); err == nil {
+			return parsed, true, false, nil
+		}
+		if attempt < 3 {
+			fmt.Fprintf(os.Stderr, "invalid choice (press Enter for new room key, or type 'none') - try again (%d left)\n", 3-attempt)
+		}
+	}
+	return [relayRoomKeyBytes]byte{}, false, false, errors.New("invalid room key selection")
 }
 
 func relayReadCA(path string) (*tls.Config, error) {
@@ -115,33 +187,220 @@ func runRelayCommand(args []string) error {
 	nickFlag := fs.String("nick", "", "client display nickname (required; never derived from OS username)")
 	identityPath := fs.String("identity-file", "", "optional 0600 Ed25519 identity seed file (default: ephemeral in memory)")
 	trustedPath := fs.String("trusted-peers", "", "optional 0600 file of preverified Ed25519 peer public keys")
+	sessionFile := fs.String("session-file", "", "optional 0600 file to save/resume client join settings (never saves password)")
+	stateFile := fs.String("state-file", "", "optional 0600 file to save/resume host identity & invite (never saves password)")
+	noSave := fs.Bool("no-save", false, "do not load or save session/host state files")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || *region < 1 || *region > 65535 ||
-		host && (*invitePath != "" || *nickFlag != "" || *identityPath != "" || *trustedPath != "") {
+		host && (*invitePath != "" || *nickFlag != "" || *identityPath != "" || *trustedPath != "" || *sessionFile != "") ||
+		!host && (*stateFile != "") {
 		return errors.New("invalid relay command arguments")
 	}
+
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	isTTY := term.IsTerminal(int(os.Stdin.Fd()))
+	now := time.Now()
 
 	var nick string
 	var idPriv ed25519.PrivateKey
 	var trustedPeers [][32]byte
-	if !host {
+	var inv relayInvite
+	var bareInvite []byte
+	var roomKey [relayRoomKeyBytes]byte
+	var hasRoomKey bool
+	var generatedRoomKey bool
+	var derpPriv [32]byte
+	var outer, inner *tls.Config
+	var err error
+	defer zeroBytes(derpPriv[:])
+	defer zeroBytes(roomKey[:])
+	defer func() { zeroBytes(bareInvite) }()
+	defer zeroBytes(inv.AdmissionSecret[:])
+
+	var clientSessionPath string
+	var hostStatePath string
+
+	if host {
+		if !*noSave {
+			if *stateFile != "" {
+				hostStatePath = *stateFile
+			} else if isTTY {
+				hostStatePath, _ = defaultSessionPath("host-session")
+			}
+		}
+		resumed := false
+		if hostStatePath != "" {
+			if saved, serr := loadHostStateFile(hostStatePath, now); serr == nil {
+				choice := sessionChoiceUse
+				if isTTY {
+					summary := fmt.Sprintf("Saved host session found: region=%d, expires in %s",
+						saved.Region, formatExpiryRemaining(saved.Expires, now))
+					choice, err = promptSavedSessionChoice(ctx, summary,
+						"Resume saved host session or start new? [Enter = resume, 'n' = new room, 'd' = delete saved]: ")
+					if err != nil {
+						saved.Clear()
+						return err
+					}
+				}
+				if choice == sessionChoiceUse {
+					cfg, pin, lerr := loadRelayTLSHost(saved.TLSEd25519Seed, saved.TLSCertDER, now)
+					if lerr == nil {
+						inv.Region = saved.Region
+						inv.Expires = saved.Expires
+						inv.AdmissionSecret = saved.AdmissionSecret
+						inv.HostCertPin = pin
+						derpPriv = saved.DERPPriv
+						inner = cfg
+						if !setFlags["relay-map"] && saved.RelayMap != "" {
+							*relayMap = saved.RelayMap
+						}
+						if !setFlags["relay-ca-file"] && saved.RelayCA != "" {
+							*relayCA = saved.RelayCA
+						}
+						if !setFlags["relay-only"] {
+							*relayOnly = saved.RelayOnly
+						}
+						if !setFlags["p2p-lan"] {
+							*p2pLAN = saved.P2PLAN
+						}
+						resumed = true
+						fmt.Fprintf(os.Stderr, "resuming saved host session (region %d, expires in %s)\n",
+							inv.Region, formatExpiryRemaining(inv.Expires, now))
+					}
+				} else if choice == sessionChoiceDelete {
+					deletePrivateFile(hostStatePath)
+				}
+				saved.Clear()
+			} else if *stateFile == "" {
+				// Auto-prune expired/corrupt default host state silently.
+				deletePrivateFile(hostStatePath)
+			}
+		}
+		if !resumed {
+			inv.Region = uint16(*region)
+			inv.Expires = uint64(now.Add(7 * 24 * time.Hour).Unix())
+			if _, err = rand.Read(inv.AdmissionSecret[:]); err != nil {
+				return err
+			}
+			if _, err = rand.Read(derpPriv[:]); err != nil {
+				return err
+			}
+			var tlsSeed [32]byte
+			var certDER []byte
+			inner, inv.HostCertPin, tlsSeed, certDER, err = newRelayTLSHostWithState(now)
+			if err != nil {
+				return err
+			}
+			if hostStatePath != "" {
+				hs := &savedHostState{
+					Region:          inv.Region,
+					Expires:         inv.Expires,
+					AdmissionSecret: inv.AdmissionSecret,
+					DERPPriv:        derpPriv,
+					TLSEd25519Seed:  tlsSeed,
+					TLSCertDER:      certDER,
+					RelayMap:        *relayMap,
+					RelayCA:         *relayCA,
+					RelayOnly:       *relayOnly,
+					P2PLAN:          *p2pLAN,
+				}
+				_ = saveHostStateFile(hostStatePath, hs)
+				hs.Clear()
+			}
+			zeroBytes(tlsSeed[:])
+			zeroBytes(certDER)
+		}
+	} else {
+		if !*noSave {
+			if *sessionFile != "" {
+				clientSessionPath = *sessionFile
+			} else if isTTY {
+				clientSessionPath, _ = defaultSessionPath("client-session")
+			}
+		}
+		resumedClient := false
+		if clientSessionPath != "" && *invitePath == "" {
+			if saved, sInv, sRK, sHasRK, serr := loadClientSessionFile(clientSessionPath, now); serr == nil {
+				choice := sessionChoiceUse
+				if isTTY {
+					modeStr := "manual /verify"
+					if sHasRK {
+						modeStr = "room-key"
+					}
+					summary := fmt.Sprintf("Saved session found: nick=%s, region=%d, mode=%s, expires in %s",
+						saved.Nick, sInv.Region, modeStr, formatExpiryRemaining(sInv.Expires, now))
+					choice, err = promptSavedSessionChoice(ctx, summary,
+						"Join saved session or start new? [Enter = rejoin saved, 'n' = new session, 'd' = delete saved]: ")
+					if err != nil {
+						saved.Clear()
+						zeroBytes(sInv.AdmissionSecret[:])
+						zeroBytes(sRK[:])
+						return err
+					}
+				}
+				if choice == sessionChoiceUse {
+					inv = sInv
+					roomKey = sRK
+					hasRoomKey = sHasRK
+					if len(saved.Invite) >= relayInviteChars {
+						bareInvite = append([]byte(nil), saved.Invite[:relayInviteChars]...)
+					}
+					if !setFlags["nick"] {
+						nick = saved.Nick
+					}
+					if !setFlags["relay-map"] && saved.RelayMap != "" {
+						*relayMap = saved.RelayMap
+					}
+					if !setFlags["relay-ca-file"] && saved.RelayCA != "" {
+						*relayCA = saved.RelayCA
+					}
+					if !setFlags["identity-file"] && saved.IdentityFile != "" {
+						*identityPath = saved.IdentityFile
+					}
+					if !setFlags["trusted-peers"] && saved.TrustedPeers != "" {
+						*trustedPath = saved.TrustedPeers
+					}
+					if !setFlags["relay-only"] {
+						*relayOnly = saved.RelayOnly
+					}
+					if !setFlags["p2p-lan"] {
+						*p2pLAN = saved.P2PLAN
+					}
+					resumedClient = true
+				} else {
+					zeroBytes(sInv.AdmissionSecret[:])
+					zeroBytes(sRK[:])
+					if choice == sessionChoiceDelete {
+						deletePrivateFile(clientSessionPath)
+					}
+				}
+				saved.Clear()
+			} else if *sessionFile == "" {
+				// Auto-prune expired/corrupt default client session silently.
+				deletePrivateFile(clientSessionPath)
+			}
+		}
+
 		if *nickFlag != "" {
 			if !validNick([]byte(*nickFlag)) {
 				return errors.New("invalid --nick (must be 1-20 printable ASCII chars, no spaces, cannot start with #, @, or *)")
 			}
 			nick = *nickFlag
-		} else {
-			var err error
+		} else if nick == "" {
 			nick, err = promptVisibleNick()
 			if err != nil {
 				return err
 			}
 		}
 		if *identityPath != "" {
-			var err error
 			idPriv, err = loadIdentityFile(*identityPath)
 			if err != nil {
 				return err
@@ -149,38 +408,22 @@ func runRelayCommand(args []string) error {
 			defer zeroBytes(idPriv)
 		}
 		if *trustedPath != "" {
-			var err error
 			trustedPeers, err = loadTrustedPeersFile(*trustedPath)
 			if err != nil {
 				return err
 			}
 		}
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	now := time.Now()
-	var inv relayInvite
-	var outer, inner *tls.Config
-	var err error
-	if host {
-		inv.Region = uint16(*region)
-		inv.Expires = uint64(now.Add(7 * 24 * time.Hour).Unix())
-		if _, err = rand.Read(inv.AdmissionSecret[:]); err != nil {
-			return err
+		if !resumedClient {
+			inv, bareInvite, roomKey, hasRoomKey, err = relayReadInvite(ctx, *invitePath)
+			if err == nil && !hasRoomKey {
+				roomKey, hasRoomKey, generatedRoomKey, err = relayPromptRoomKey(ctx)
+			}
+			if err != nil {
+				return err
+			}
 		}
-		inner, inv.HostCertPin, err = newRelayTLSHost(now)
-	} else {
-		inv, err = relayReadInvite(ctx, *invitePath)
-		if err == nil {
-			inner = relayTLSJoin(inv.HostCertPin)
-		}
+		inner = relayTLSJoin(inv.HostCertPin)
 	}
-	if err != nil {
-		return err
-	}
-	defer zeroBytes(inv.AdmissionSecret[:])
 
 	pw, err := relayReadPassword(ctx, *passwordPath, "Room join password (hidden): ", "room join password", minJoinPasswordBytes)
 	if err != nil {
@@ -188,95 +431,142 @@ func runRelayCommand(args []string) error {
 	}
 	defer zeroBytes(pw)
 
-	var room *relayRoom
-	if host {
-		room, err = newRelayRoom(pw)
-		if err != nil {
-			return err
-		}
-	}
-
 	outer, err = relayReadCA(*relayCA)
 	if err != nil {
 		return err
 	}
-	endpoint, err := relayEndpointForRegion(ctx, *relayMap, inv.Region, outer)
-	if err != nil {
-		return err
-	}
-	link, err := openRelayDERP(ctx, endpoint.derpURL, outer)
-	if err != nil {
-		return err
-	}
-	defer link.Close()
-	if host {
-		inv.HostKey = link.LocalKey()
-	}
-
-	p2p := newRelayP2PLink(link, host, endpoint, *relayOnly, *p2pLAN)
-	defer p2p.Close()
-	mux, err := newRelayMux(ctx, p2p, inv, host)
-	if err != nil {
-		return err
-	}
-	defer mux.Close()
-	fmt.Fprintf(os.Stderr, "DERP relay region %d at %s\n", inv.Region, endpoint.host)
 
 	if host {
-		p2p.SetOnStatus(func(peer [32]byte, isP2P bool) {
-			label := room.peerLabelForDERP(peer)
-			if label == "" {
-				label = "peer"
-			}
-			if isP2P {
-				fmt.Fprintf(os.Stderr, "peer %s: P2P\n", label)
-			} else {
-				fmt.Fprintf(os.Stderr, "peer %s: DERP (fallback)\n", label)
-			}
-		})
-		p2p.SetOnLocalCands(func(payload []byte) {
-			room.broadcastP2PCands(payload)
-		})
-		token, err := inv.encode(time.Now())
+		room, err := newRelayRoom(pw)
 		if err != nil {
 			return err
 		}
-		if _, err = fmt.Fprintln(os.Stdout, token); err != nil {
-			return err
-		}
-		slots := make(chan struct{}, 16)
-		var handlers sync.WaitGroup
-		defer func() {
-			_ = mux.Close()
-			handlers.Wait()
-		}()
-		for {
-			pipe, peerPub, err := mux.Accept(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil
+		printedInvite := false
+		backoff := 500 * time.Millisecond
+		for ctx.Err() == nil {
+			if time.Now().Unix() >= int64(inv.Expires) {
+				fmt.Fprintln(os.Stderr, "host invite expired; shutting down")
+				return nil
+			}
+			endpoint, eerr := relayEndpointForRegion(ctx, *relayMap, inv.Region, outer)
+			if eerr != nil {
+				if !printedInvite {
+					return eerr
 				}
-				return err
-			}
-			select {
-			case slots <- struct{}{}:
-				handlers.Add(1)
-				go func() {
-					defer handlers.Done()
-					defer func() { <-slots }()
-					defer pipe.Close()
-					tlsConn := tls.Server(pipe, inner)
-					d, cancel := context.WithTimeout(ctx, 20*time.Second)
-					e := tlsConn.HandshakeContext(d)
-					cancel()
-					if e == nil && checkRelayTLS(tlsConn) == nil {
-						room.servePeer(ctx, tlsConn, peerPub, p2p)
+			} else {
+				link, derr := openRelayDERPWithKey(ctx, endpoint.derpURL, outer, &derpPriv)
+				if derr != nil {
+					if !printedInvite {
+						return derr
 					}
-				}()
-			default:
-				pipe.Close()
+				} else {
+					inv.HostKey = link.LocalKey()
+					p2p := newRelayP2PLink(link, true, endpoint, *relayOnly, *p2pLAN)
+					muxCtx, cancelMux := context.WithCancel(context.Background())
+					mux, merr := newRelayMux(muxCtx, p2p, inv, true)
+					if merr != nil {
+						cancelMux()
+						_ = p2p.Close()
+						_ = link.Close()
+						if !printedInvite {
+							return merr
+						}
+					} else {
+						backoff = 500 * time.Millisecond
+						if !printedInvite {
+							fmt.Fprintf(os.Stderr, "DERP relay region %d at %s\n", inv.Region, endpoint.host)
+							token, terr := inv.encode(time.Now())
+							if terr != nil {
+								_ = mux.Close()
+								cancelMux()
+								_ = p2p.Close()
+								_ = link.Close()
+								return terr
+							}
+							if _, terr = fmt.Fprintln(os.Stdout, token); terr != nil {
+								_ = mux.Close()
+								cancelMux()
+								_ = p2p.Close()
+								_ = link.Close()
+								return terr
+							}
+							printedInvite = true
+						} else {
+							fmt.Fprintf(os.Stderr, "DERP reconnected region %d at %s (same tc4. invite active)\n", inv.Region, endpoint.host)
+						}
+
+						p2p.SetOnStatus(func(peer [32]byte, isP2P bool) {
+							label := room.peerLabelForDERP(peer)
+							if label == "" {
+								label = "peer"
+							}
+							if isP2P {
+								fmt.Fprintf(os.Stderr, "peer %s: P2P\n", label)
+							} else {
+								fmt.Fprintf(os.Stderr, "peer %s: DERP (fallback)\n", label)
+							}
+						})
+						p2p.SetOnLocalCands(func(payload []byte) {
+							room.broadcastP2PCands(payload)
+						})
+
+						slots := make(chan struct{}, relayRoomMaxClients)
+						var handlers sync.WaitGroup
+						connCtx, cancelConn := context.WithCancel(ctx)
+						for {
+							pipe, peerPub, aerr := mux.Accept(connCtx)
+							if aerr != nil {
+								break
+							}
+							select {
+							case slots <- struct{}{}:
+								handlers.Add(1)
+								go func() {
+									defer handlers.Done()
+									defer func() { <-slots }()
+									defer pipe.Close()
+									tlsConn := tls.Server(pipe, inner)
+									d, cancel := context.WithTimeout(connCtx, 20*time.Second)
+									e := tlsConn.HandshakeContext(d)
+									cancel()
+									if e == nil && checkRelayTLS(tlsConn) == nil {
+										room.servePeer(connCtx, tlsConn, peerPub, p2p)
+									}
+								}()
+							default:
+								pipe.Close()
+							}
+						}
+						cancelConn()
+						handlers.Wait()
+						if ctx.Err() != nil {
+							time.Sleep(100 * time.Millisecond)
+						}
+						_ = mux.Close()
+						cancelMux()
+						_ = p2p.Close()
+						_ = link.Close()
+						if ctx.Err() != nil {
+							return nil
+						}
+					}
+				}
+			}
+
+			fmt.Fprintf(os.Stderr, "DERP connection lost — reconnecting in %s...\n", backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > 15*time.Second {
+				backoff = 15 * time.Second
 			}
 		}
+		return nil
 	}
 
 	localID, err := newLocalIdentity(idPriv)
@@ -286,25 +576,95 @@ func runRelayCommand(args []string) error {
 	defer localID.Clear()
 	fmt.Fprintf(os.Stderr, "local identity key: %s\n", hex.EncodeToString(localID.idPub[:]))
 
-	dial, cancel := context.WithTimeout(ctx, 20*time.Second)
-	pipe, _, err := mux.Accept(dial)
+	dialClient := func(dctx context.Context) (*relayClientConn, error) {
+		endpoint, eerr := relayEndpointForRegion(dctx, *relayMap, inv.Region, outer)
+		if eerr != nil {
+			return nil, eerr
+		}
+		link, lerr := openRelayDERP(dctx, endpoint.derpURL, outer)
+		if lerr != nil {
+			return nil, lerr
+		}
+		p2p := newRelayP2PLink(link, false, endpoint, *relayOnly, *p2pLAN)
+		mux, merr := newRelayMux(ctx, p2p, inv, false)
+		if merr != nil {
+			_ = p2p.Close()
+			_ = link.Close()
+			return nil, merr
+		}
+		pipe, _, aerr := mux.Accept(dctx)
+		if aerr != nil {
+			_ = mux.Close()
+			_ = p2p.Close()
+			_ = link.Close()
+			return nil, aerr
+		}
+		c := tls.Client(pipe, inner)
+		if herr := c.HandshakeContext(dctx); herr != nil {
+			_ = c.Close()
+			_ = pipe.Close()
+			_ = mux.Close()
+			_ = p2p.Close()
+			_ = link.Close()
+			return nil, errors.New("relay invite host identity or handshake failed")
+		}
+		if cerr := checkRelayTLS(c); cerr != nil {
+			_ = c.Close()
+			_ = pipe.Close()
+			_ = mux.Close()
+			_ = p2p.Close()
+			_ = link.Close()
+			return nil, cerr
+		}
+		return &relayClientConn{
+			conn: c,
+			p2p:  p2p,
+			cleanup: func() {
+				_ = c.Close()
+				_ = pipe.Close()
+				mux.waitForClientClose(ctx)
+				_ = mux.Close()
+				_ = p2p.Close()
+				_ = link.Close()
+			},
+		}, nil
+	}
+
+	initDialCtx, initCancel := context.WithTimeout(ctx, 20*time.Second)
+	initialConn, err := dialClient(initDialCtx)
+	initCancel()
 	if err != nil {
-		cancel()
 		return err
 	}
-	defer pipe.Close()
-	c := tls.Client(pipe, inner)
-	err = c.HandshakeContext(dial)
-	cancel()
-	if err != nil {
-		return errors.New("relay invite host identity or handshake failed")
+	fmt.Fprintf(os.Stderr, "DERP relay region %d connected; hybrid TLS ready\n", inv.Region)
+
+	onAuthed := func() {
+		if clientSessionPath == "" || *noSave || len(bareInvite) != relayInviteChars {
+			return
+		}
+		var saveInv []byte
+		if hasRoomKey {
+			saveInv = formatRelayInviteWithRoomKey(bareInvite, roomKey)
+		} else {
+			saveInv = append([]byte(nil), bareInvite...)
+		}
+		cs := &savedClientSession{
+			Nick:         nick,
+			Invite:       saveInv,
+			RelayMap:     *relayMap,
+			RelayCA:      *relayCA,
+			IdentityFile: *identityPath,
+			TrustedPeers: *trustedPath,
+			RelayOnly:    *relayOnly,
+			P2PLAN:       *p2pLAN,
+		}
+		_ = saveClientSessionFile(clientSessionPath, cs)
+		cs.Clear()
 	}
-	if err = checkRelayTLS(c); err != nil {
-		return err
+
+	var rkPtr *[relayRoomKeyBytes]byte
+	if hasRoomKey {
+		rkPtr = &roomKey
 	}
-	fmt.Fprintln(os.Stderr, "invite host verified via DERP; hybrid TLS ready")
-	err = runRelayRoomClientWithP2P(ctx, c, nick, pw, localID, trustedPeers, os.Stdin, os.Stdout, p2p, inv.HostKey)
-	_ = c.Close()
-	mux.waitForClientClose(ctx)
-	return err
+	return runRelayRoomClientWithP2P(ctx, initialConn, dialClient, inv.Expires, nick, pw, localID, trustedPeers, rkPtr, bareInvite, generatedRoomKey, onAuthed, os.Stdin, os.Stdout, inv.HostKey)
 }

@@ -170,7 +170,7 @@ static tc_room_peer *find_peer_by_ref(tc_client_ui *ui, const char *ref) {
         return NULL;
     }
     for (size_t i = 0; i < TC_MAX_PEERS; i++) {
-        if (ui->peers[i].used && ui->peers[i].pair.verified &&
+        if (ui->peers[i].used && tc_pair_can_channel(&ui->peers[i].pair) &&
             (strcasecmp(ui->peers[i].display_nick, ref) == 0 || strcasecmp(ui->peers[i].nick, ref) == 0))
             return &ui->peers[i];
     }
@@ -348,12 +348,12 @@ static void tui_append_status_bar(const tc_client_ui *t, char *buf, size_t cap, 
         used += llen;
     }
 
-    const char *mode = t->is_p2p ? " P2P " : " DERP ";
+    const char *mode = t->disconnected ? " OFFLINE " : (t->is_p2p ? " P2P " : " DERP ");
     size_t mlen = strlen(mode);
     if (used + 1u + mlen <= maxc) {
         if (t->use_color) sb_str(buf, cap, len, "\033[0;36m");
         sb_str(buf, cap, len, sep);
-        if (t->use_color) sb_str(buf, cap, len, t->is_p2p ? "\033[1;32m" : "\033[33m");
+        if (t->use_color) sb_str(buf, cap, len, t->disconnected ? "\033[1;31m" : (t->is_p2p ? "\033[1;32m" : "\033[33m"));
         sb_append(buf, cap, len, mode, mlen);
         used += 1u + mlen;
     }
@@ -660,11 +660,21 @@ void tc_ui_set_transport(tc_client_ui *ui, int is_p2p) {
     tc_ui_print_sys_tab(ui, 0, is_p2p ? "transport upgraded: direct P2P" : "transport fallback: DERP relay");
 }
 
+static const uint8_t *ui_room_key(const tc_client_ui *ui) {
+    return (ui && ui->has_room_key) ? ui->room_key : NULL;
+}
+
+static void ui_compute_chan_id(const tc_client_ui *ui, const char *name, uint8_t out[TC_CHAN_ID_LEN]) {
+    tc_compute_channel_id_keyed(name, ui_room_key(ui), out);
+}
+
 void tc_ui_init(tc_client_ui *ui,
                 const char *nick,
                 const uint8_t my_peer_id[TC_PEER_ID_LEN],
                 tc_local_identity *local_id,
                 const tc_trusted_peers *trusted,
+                const uint8_t *room_key,
+                const char *bare_invite,
                 tc_send_frame_fn send_fn,
                 void *send_ctx) {
     memset(ui, 0, sizeof(*ui));
@@ -674,11 +684,22 @@ void tc_ui_init(tc_client_ui *ui,
     ui->trusted = trusted;
     ui->send_fn = send_fn;
     ui->send_ctx = send_ctx;
+    if (bare_invite && strlen(bare_invite) == TC_RELAY_INVITE_CHARS) {
+        memcpy(ui->bare_invite, bare_invite, TC_RELAY_INVITE_CHARS);
+        ui->bare_invite[TC_RELAY_INVITE_CHARS] = '\0';
+    }
+    if (room_key) {
+        ui->has_room_key = 1;
+        memcpy(ui->room_key, room_key, TC_ROOM_KEY_BYTES);
+        if (ui->bare_invite[0]) {
+            (void)tc_invite_format_with_room_key(ui->bare_invite, ui->room_key, ui->share_invite);
+        }
+    }
 
     ui->tabs[0].used = 1;
     ui->tabs[0].is_dm = 0;
     (void)snprintf(ui->tabs[0].name, sizeof(ui->tabs[0].name), "#general");
-    tc_compute_channel_id("#general", ui->tabs[0].chan_id);
+    ui_compute_chan_id(ui, "#general", ui->tabs[0].chan_id);
     (void)tc_sender_chain_rotate(&ui->tabs[0].my_chain);
     ui->cur_tab = 0;
     ui->hist_pos = -1;
@@ -710,6 +731,10 @@ void tc_ui_init(tc_client_ui *ui,
 
 void tc_ui_cleanup(tc_client_ui *ui) {
     if (!ui) return;
+    OPENSSL_cleanse(ui->room_key, sizeof(ui->room_key));
+    ui->has_room_key = 0;
+    OPENSSL_cleanse(ui->bare_invite, sizeof(ui->bare_invite));
+    OPENSSL_cleanse(ui->share_invite, sizeof(ui->share_invite));
     for (size_t i = 0; i < TC_MAX_PEERS; i++) {
         tc_pair_session_clear(&ui->peers[i].pair);
         for (size_t j = 0; j < TC_MAX_TABS; j++) tc_sender_chain_clear(&ui->peers[i].chan_keys[j].sc);
@@ -731,9 +756,50 @@ void tc_ui_cleanup(tc_client_ui *ui) {
     (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &ui->orig_term);
 }
 
+void tc_ui_on_disconnect(tc_client_ui *ui) {
+    if (!ui) return;
+    ui->disconnected = 1;
+    ui->is_p2p = 0;
+    ui->send_fn = NULL;
+    ui->send_ctx = NULL;
+    for (size_t i = 0; i < TC_MAX_PEERS; i++) {
+        tc_pair_session_clear(&ui->peers[i].pair);
+        for (size_t j = 0; j < TC_MAX_TABS; j++) tc_sender_chain_clear(&ui->peers[i].chan_keys[j].sc);
+        memset(&ui->peers[i], 0, sizeof(ui->peers[i]));
+    }
+    for (size_t i = 0; i < TC_MAX_TABS; i++) {
+        if (ui->tabs[i].used && !ui->tabs[i].is_dm) {
+            (void)tc_sender_chain_rotate(&ui->tabs[i].my_chain);
+            ui->tabs[i].need_rotate = 0;
+        }
+    }
+    tc_ui_print_sys_tab(ui, 0, "disconnected from host — reconnecting...");
+    if (ui->active) tui_redraw_bars(ui);
+}
+
+void tc_ui_on_reconnect(tc_client_ui *ui, const uint8_t new_peer_id[TC_PEER_ID_LEN],
+                        tc_send_frame_fn send_fn, void *send_ctx) {
+    if (!ui || !new_peer_id) return;
+    memcpy(ui->my_peer_id, new_peer_id, TC_PEER_ID_LEN);
+    ui->send_fn = send_fn;
+    ui->send_ctx = send_ctx;
+    ui->disconnected = 0;
+    for (size_t i = 0; i < TC_MAX_TABS; i++) {
+        if (ui->tabs[i].used && !ui->tabs[i].is_dm) {
+            if (!ui->tabs[i].my_chain.active) (void)tc_sender_chain_rotate(&ui->tabs[i].my_chain);
+            if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, '+', ui->tabs[i].chan_id, TC_CHAN_ID_LEN);
+        }
+    }
+    char sh[8], msg[128];
+    tc_format_peer_short(new_peer_id, sh);
+    (void)snprintf(msg, sizeof(msg), "reconnected as %s (%s)", ui->nick, sh);
+    tc_ui_print_sys_tab(ui, 0, msg);
+    if (ui->active) tui_redraw_bars(ui);
+}
+
 static void send_pair_inner(tc_client_ui *ui, tc_room_peer *p, const uint8_t *inner, size_t inner_len) {
     /* HARD GATE: never send encrypted inner payload to an unverified peer. */
-    if (!p || !p->pair.verified || !ui->send_fn) return;
+    if (!p || !tc_pair_can_channel(&p->pair) || !ui->send_fn) return;
     uint8_t pkt[TC_PEER_ID_LEN + 8u + TC_MAX_BUCKET + TC_GCM_TAG_LEN];
     uint64_t seq = 0;
     size_t ct_len = 0;
@@ -763,7 +829,7 @@ static void send_sync_req(tc_client_ui *ui, tc_room_peer *p) {
 }
 
 static void send_sender_key(tc_client_ui *ui, tc_room_peer *p, const tc_tui_tab *tab) {
-    if (!p || !p->pair.verified || !tab || !tab->used || tab->is_dm || !tab->my_chain.active || tab->need_rotate) return;
+    if (!p || !tc_pair_can_channel(&p->pair) || !tab || !tab->used || tab->is_dm || !tab->my_chain.active || tab->need_rotate) return;
     int cidx = peer_chan_index(p, tab->chan_id);
     if (!p->got_hello && cidx >= 0 && p->sent_key_id[cidx] == tab->my_chain.key_id) return;
     size_t nlen = strlen(tab->name);
@@ -782,14 +848,7 @@ static void send_sender_key(tc_client_ui *ui, tc_room_peer *p, const tc_tui_tab 
     if (cidx >= 0) p->sent_key_id[cidx] = tab->my_chain.key_id;
 }
 
-static void mark_peer_verified(tc_client_ui *ui, tc_room_peer *p, const char *reason) {
-    if (!p || p->pair.state != TC_PAIR_ST_READY) return;
-    p->pair.verified = 1;
-    char sas[20], msg[160];
-    tc_format_sas(p->pair.sas, sas);
-    (void)snprintf(msg, sizeof(msg), "peer %s verified (%s) | SAS %s", p->short_id, reason, sas);
-    tc_ui_print_sys_tab(ui, 0, msg);
-
+static void send_peer_unlock_frames(tc_client_ui *ui, tc_room_peer *p) {
     send_hello(ui, p);
     for (size_t i = 0; i < TC_MAX_TABS; i++) {
         if (ui->tabs[i].used && !ui->tabs[i].is_dm && peer_in_channel(p, ui->tabs[i].chan_id)) {
@@ -799,9 +858,36 @@ static void mark_peer_verified(tc_client_ui *ui, tc_room_peer *p, const char *re
     send_sync_req(ui, p);
 }
 
+static void mark_peer_verified(tc_client_ui *ui, tc_room_peer *p, const char *reason) {
+    if (!p || p->pair.state != TC_PAIR_ST_READY) return;
+    int was_unlocked = tc_pair_can_channel(&p->pair);
+    p->pair.id_verified = 1;
+    char sas[20], msg[160];
+    tc_format_sas(p->pair.sas, sas);
+    (void)snprintf(msg, sizeof(msg), "peer %s verified (%s) | SAS %s", p->short_id, reason, sas);
+    tc_ui_print_sys_tab(ui, 0, msg);
+    if (!was_unlocked) {
+        send_peer_unlock_frames(ui, p);
+    }
+}
+
 static void on_pair_ready(tc_client_ui *ui, tc_room_peer *p) {
     if (tc_is_trusted_peer(ui->trusted, p->pair.peer_bundle.id_pub)) {
+        if (ui->has_room_key && p->pair.use_room_key) {
+            p->pair.room_verified = 1;
+        }
         mark_peer_verified(ui, p, "preverified identity");
+        return;
+    }
+    if (ui->has_room_key && p->pair.use_room_key) {
+        p->pair.room_verified = 1;
+        char sas[20], msg[220];
+        tc_format_sas(p->pair.sas, sas);
+        (void)snprintf(msg, sizeof(msg),
+                       "peer %s connected [ROOM MEMBER] | SAS %s (channels unlocked; run /verify %s <SAS> to enable /dm)",
+                       p->short_id, sas, p->short_id);
+        tc_ui_print_sys_tab(ui, 0, msg);
+        send_peer_unlock_frames(ui, p);
         return;
     }
     char sas[20], msg[220];
@@ -817,13 +903,17 @@ static void rotate_channel_key(tc_client_ui *ui, tc_tui_tab *tab) {
     if (tc_sender_chain_rotate(&tab->my_chain) != 0) return;
     tab->need_rotate = 0;
     for (size_t i = 0; i < TC_MAX_PEERS; i++) {
-        if (ui->peers[i].used && ui->peers[i].pair.verified && peer_in_channel(&ui->peers[i], tab->chan_id)) {
+        if (ui->peers[i].used && tc_pair_can_channel(&ui->peers[i].pair) && peer_in_channel(&ui->peers[i], tab->chan_id)) {
             send_sender_key(ui, &ui->peers[i], tab);
         }
     }
 }
 
 int tc_ui_join_channel(tc_client_ui *ui, const char *name) {
+    if (ui->disconnected) {
+        tc_ui_print_sys(ui, "offline — waiting to reconnect (Ctrl-C to quit)");
+        return 0;
+    }
     char low[TC_CHAN_NAME_MAX + 1u];
     size_t n = strlen(name);
     if (n < 2u || n > TC_CHAN_NAME_MAX) return -1;
@@ -836,7 +926,7 @@ int tc_ui_join_channel(tc_client_ui *ui, const char *name) {
     if (!tc_valid_channel_name(low, n)) return -1;
 
     uint8_t cid[TC_CHAN_ID_LEN];
-    tc_compute_channel_id(low, cid);
+    ui_compute_chan_id(ui, low, cid);
     int idx = open_chan_tab(ui, low, cid);
     if (idx < 0) {
         tc_ui_print_sys(ui, "max tabs open (use /part or /close first)");
@@ -845,7 +935,7 @@ int tc_ui_join_channel(tc_client_ui *ui, const char *name) {
     if (!ui->tabs[idx].my_chain.active) (void)tc_sender_chain_rotate(&ui->tabs[idx].my_chain);
     if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, '+', cid, TC_CHAN_ID_LEN);
     for (size_t i = 0; i < TC_MAX_PEERS; i++) {
-        if (ui->peers[i].used && ui->peers[i].pair.verified && peer_in_channel(&ui->peers[i], cid)) {
+        if (ui->peers[i].used && tc_pair_can_channel(&ui->peers[i].pair) && peer_in_channel(&ui->peers[i], cid)) {
             send_sender_key(ui, &ui->peers[i], &ui->tabs[idx]);
         }
     }
@@ -857,7 +947,7 @@ static void part_channel(tc_client_ui *ui, const char *name) {
     int idx = (int)ui->cur_tab;
     if (name && *name) {
         uint8_t cid[TC_CHAN_ID_LEN];
-        tc_compute_channel_id(name, cid);
+        ui_compute_chan_id(ui, name, cid);
         idx = find_chan_tab(ui, cid);
     }
     if (idx <= 0 || !ui->tabs[idx].used || ui->tabs[idx].is_dm) {
@@ -903,10 +993,11 @@ void tc_ui_on_peer_join(tc_client_ui *ui, const uint8_t *body, size_t len) {
     p->pair.peer_bundle = bundle;
 
     if (memcmp(ui->my_peer_id, pid, TC_PEER_ID_LEN) > 0) {
+        const uint8_t *rk = ui_room_key(ui);
         uint8_t pkt[TC_PEER_ID_LEN + 1u + TC_PAIR_INIT_LEN];
         memcpy(pkt, pid, TC_PEER_ID_LEN);
-        pkt[TC_PEER_ID_LEN] = TC_PAIR_SUB_INIT;
-        if (tc_pair_initiate(&p->pair, ui->local_id, ui->my_peer_id, pid, &bundle,
+        pkt[TC_PEER_ID_LEN] = rk ? TC_PAIR_SUB_INIT_RK : TC_PAIR_SUB_INIT;
+        if (tc_pair_initiate(&p->pair, ui->local_id, ui->my_peer_id, pid, &bundle, rk,
                              pkt + TC_PEER_ID_LEN + 1u) == 0) {
             if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, 'K', pkt, sizeof(pkt));
         }
@@ -919,7 +1010,7 @@ void tc_ui_on_peer_leave(tc_client_ui *ui, const uint8_t *body, size_t len) {
     tc_room_peer *p = find_peer_by_id(ui, body);
     if (!p) return;
 
-    int was_verified = p->pair.verified;
+    int was_verified = tc_pair_can_channel(&p->pair);
     char label[TC_NICK_MAX + 8u];
     (void)snprintf(label, sizeof(label), "%s", p->display_nick[0] ? p->display_nick : p->short_id);
     uint8_t affected[TC_MAX_TABS][TC_CHAN_ID_LEN];
@@ -956,28 +1047,36 @@ void tc_ui_on_pair_hs(tc_client_ui *ui, const uint8_t *body, size_t len) {
     uint8_t sub = body[TC_PEER_ID_LEN];
     const uint8_t *pl = body + TC_PEER_ID_LEN + 1u;
     size_t plen = len - TC_PEER_ID_LEN - 1u;
+    const uint8_t *rk = ui_room_key(ui);
+    uint8_t want_init    = rk ? TC_PAIR_SUB_INIT_RK    : TC_PAIR_SUB_INIT;
+    uint8_t want_ack     = rk ? TC_PAIR_SUB_ACK_RK     : TC_PAIR_SUB_ACK;
+    uint8_t want_confirm = rk ? TC_PAIR_SUB_CONFIRM_RK : TC_PAIR_SUB_CONFIRM;
 
-    if (sub == TC_PAIR_SUB_INIT && p->pair.state == TC_PAIR_ST_NONE &&
+    /* Fail-closed no-downgrade: accept ONLY the sub-types matching our active mode. */
+    if (sub == want_init && p->pair.state == TC_PAIR_ST_NONE &&
         memcmp(p->id, ui->my_peer_id, TC_PEER_ID_LEN) > 0) {
-        uint8_t pkt[TC_PEER_ID_LEN + 1u + TC_PAIR_ACK_LEN];
+        uint8_t pkt[TC_PEER_ID_LEN + 1u + TC_PAIR_ACK_RK_LEN];
+        size_t ack_len = 0;
         memcpy(pkt, p->id, TC_PEER_ID_LEN);
-        pkt[TC_PEER_ID_LEN] = TC_PAIR_SUB_ACK;
+        pkt[TC_PEER_ID_LEN] = want_ack;
         if (tc_pair_respond(&p->pair, ui->local_id, ui->my_peer_id, p->id, &p->pair.peer_bundle,
-                            pl, plen, pkt + TC_PEER_ID_LEN + 1u) == 0) {
-            if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, 'K', pkt, sizeof(pkt));
+                            pl, plen, rk, pkt + TC_PEER_ID_LEN + 1u, TC_PAIR_ACK_RK_LEN, &ack_len) == 0) {
+            if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, 'K', pkt, TC_PEER_ID_LEN + 1u + ack_len);
         }
         OPENSSL_cleanse(pkt, sizeof(pkt));
-    } else if (sub == TC_PAIR_SUB_ACK) {
-        uint8_t pkt[TC_PEER_ID_LEN + 1u + TC_PAIR_CONFIRM_LEN];
+    } else if (sub == want_ack) {
+        uint8_t pkt[TC_PEER_ID_LEN + 1u + TC_PAIR_CONFIRM_RK_LEN];
+        size_t conf_len = 0;
         memcpy(pkt, p->id, TC_PEER_ID_LEN);
-        pkt[TC_PEER_ID_LEN] = TC_PAIR_SUB_CONFIRM;
-        if (tc_pair_finish_ack(&p->pair, pl, plen, pkt + TC_PEER_ID_LEN + 1u) == 0) {
-            if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, 'K', pkt, sizeof(pkt));
+        pkt[TC_PEER_ID_LEN] = want_confirm;
+        if (tc_pair_finish_ack(&p->pair, pl, plen, rk,
+                               pkt + TC_PEER_ID_LEN + 1u, TC_PAIR_CONFIRM_RK_LEN, &conf_len) == 0) {
+            if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, 'K', pkt, TC_PEER_ID_LEN + 1u + conf_len);
             on_pair_ready(ui, p);
         }
         OPENSSL_cleanse(pkt, sizeof(pkt));
-    } else if (sub == TC_PAIR_SUB_CONFIRM) {
-        if (tc_pair_finish_confirm(&p->pair, pl, plen) == 0) {
+    } else if (sub == want_confirm) {
+        if (tc_pair_finish_confirm(&p->pair, pl, plen, rk) == 0) {
             on_pair_ready(ui, p);
         }
     }
@@ -987,7 +1086,7 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
     if (!body || len <= TC_PEER_ID_LEN + 8u + TC_GCM_TAG_LEN) return;
     tc_room_peer *p = find_peer_by_id(ui, body);
     /* HARD VERIFICATION GATE: drop any PAIR_MSG from an unverified peer. */
-    if (!p || !p->pair.verified) return;
+    if (!p || !tc_pair_can_channel(&p->pair)) return;
 
     uint64_t seq = get_be64(body + TC_PEER_ID_LEN);
     uint8_t pt[TC_MAX_BUCKET];
@@ -1022,7 +1121,7 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
                     found_seen = 1;
                     if (sodium_memcmp(ui->seen_nicks[i].id_pub, p->pair.peer_bundle.id_pub, 32u) != 0) {
                         (void)snprintf(msg, sizeof(msg),
-                                       "WARNING: verified peer %s claims nick %s previously held by a different key",
+                                       "WARNING: peer %s claims nick %s previously held by a different key",
                                        p->short_id, nick);
                         tc_ui_print_sys_tab(ui, 0, msg);
                     }
@@ -1042,7 +1141,7 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
 
             int collision = 0;
             for (size_t i = 0; i < TC_MAX_PEERS; i++) {
-                if (ui->peers[i].used && &ui->peers[i] != p && ui->peers[i].pair.verified &&
+                if (ui->peers[i].used && &ui->peers[i] != p && tc_pair_can_channel(&ui->peers[i].pair) &&
                     strcasecmp(ui->peers[i].nick, nick) == 0) { collision = 1; break; }
             }
             int first = (p->nick[0] == '\0');
@@ -1057,7 +1156,11 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             int dm_idx = find_dm_tab_by_peer(ui, p->id);
             if (dm_idx >= 0) (void)snprintf(ui->tabs[dm_idx].name, sizeof(ui->tabs[dm_idx].name), "%s", display_nick);
             if (first) {
-                (void)snprintf(msg, sizeof(msg), "peer %s is %s", p->short_id, p->display_nick);
+                if (p->pair.id_verified) {
+                    (void)snprintf(msg, sizeof(msg), "peer %s is %s", p->short_id, p->display_nick);
+                } else {
+                    (void)snprintf(msg, sizeof(msg), "peer %s is %s [ROOM MEMBER]", p->short_id, p->display_nick);
+                }
                 tc_ui_print_sys_tab(ui, 0, msg);
             }
             if (ui->active) tui_redraw_bars(ui);
@@ -1086,7 +1189,7 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             memcpy(cname, data + TC_CHAN_ID_LEN + 45u, nlen);
             cname[nlen] = '\0';
             uint8_t expect_cid[TC_CHAN_ID_LEN];
-            tc_compute_channel_id(cname, expect_cid);
+            ui_compute_chan_id(ui, cname, expect_cid);
             if (tc_valid_channel_name(cname, nlen) && memcmp(expect_cid, cid, TC_CHAN_ID_LEN) == 0 &&
                 find_chan_tab(ui, cid) >= 0) {
                 tc_sender_chain *sc = peer_get_chan_key(p, cid, 1);
@@ -1100,7 +1203,10 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             }
         }
     } else if (kind == TC_INNER_DM_OFFER) {
-        if (p->dm_state == TC_DM_OUTGOING) {
+        /* STRICT DM GATE: require full identity verification (id_verified), NOT merely [ROOM MEMBER]. */
+        if (!tc_pair_can_dm(&p->pair)) {
+            /* drop */
+        } else if (p->dm_state == TC_DM_OUTGOING) {
             /* Simultaneous /dm: both verified peers already explicitly consented. */
             p->dm_state = TC_DM_ACTIVE;
             uint8_t inner[1] = { TC_INNER_DM_ACCEPT };
@@ -1123,7 +1229,7 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             if (ui->active) tui_redraw_bars(ui);
         }
     } else if (kind == TC_INNER_DM_ACCEPT) {
-        if (p->dm_state == TC_DM_OUTGOING) {
+        if (tc_pair_can_dm(&p->pair) && p->dm_state == TC_DM_OUTGOING) {
             p->dm_state = TC_DM_ACTIVE;
             const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
             char sas[20];
@@ -1134,7 +1240,7 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             if (ui->active) tui_redraw_bars(ui);
         }
     } else if (kind == TC_INNER_DM_DECLINE) {
-        if (p->dm_state == TC_DM_OUTGOING) {
+        if (tc_pair_can_dm(&p->pair) && p->dm_state == TC_DM_OUTGOING) {
             p->dm_state = TC_DM_NONE;
             const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
             int idx = find_dm_tab_by_peer(ui, p->id);
@@ -1143,8 +1249,8 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             if (ui->active) tui_redraw_bars(ui);
         }
     } else if (kind == TC_INNER_DM_TEXT) {
-        /* HARD SEPARATE CONSENT + VERIFICATION GATE */
-        if (p->pair.verified && p->dm_state == TC_DM_ACTIVE && dlen > 0) {
+        /* HARD SEPARATE CONSENT + FULL IDENTITY VERIFICATION GATE */
+        if (tc_pair_can_dm(&p->pair) && p->dm_state == TC_DM_ACTIVE && dlen > 0) {
             char clean[TC_MSG_MAX + 1u];
             tc_sanitize_text(data, dlen, clean, sizeof(clean));
             if (clean[0]) {
@@ -1157,12 +1263,14 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             }
         }
     } else if (kind == TC_INNER_DM_CLOSE) {
-        p->dm_state = TC_DM_NONE;
-        const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
-        int idx = find_dm_tab_by_peer(ui, p->id);
-        (void)snprintf(msg, sizeof(msg), "%s closed the DM", lbl);
-        if (idx >= 0) tc_ui_print_sys_tab(ui, (size_t)idx, msg);
-        if (ui->active) tui_redraw_bars(ui);
+        if (tc_pair_can_dm(&p->pair)) {
+            p->dm_state = TC_DM_NONE;
+            const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
+            int idx = find_dm_tab_by_peer(ui, p->id);
+            (void)snprintf(msg, sizeof(msg), "%s closed the DM", lbl);
+            if (idx >= 0) tc_ui_print_sys_tab(ui, (size_t)idx, msg);
+            if (ui->active) tui_redraw_bars(ui);
+        }
     }
 
     OPENSSL_cleanse(pt, sizeof(pt));
@@ -1175,7 +1283,7 @@ void tc_ui_on_chan_join(tc_client_ui *ui, const uint8_t *body, size_t len) {
     if (!p) return;
     peer_add_channel(p, cid);
     int idx = find_chan_tab(ui, cid);
-    if (idx >= 0 && p->pair.verified) {
+    if (idx >= 0 && tc_pair_can_channel(&p->pair)) {
         send_sender_key(ui, p, &ui->tabs[idx]);
     }
 }
@@ -1187,7 +1295,7 @@ void tc_ui_on_chan_part(tc_client_ui *ui, const uint8_t *body, size_t len) {
     if (!p) return;
     int was_in = peer_in_channel(p, cid);
     peer_remove_channel(p, cid);
-    if (was_in && p->pair.verified) {
+    if (was_in && tc_pair_can_channel(&p->pair)) {
         int idx = find_chan_tab(ui, cid);
         if (idx >= 0) ui->tabs[idx].need_rotate = 1;
     }
@@ -1204,7 +1312,7 @@ void tc_ui_on_chan_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
 
     tc_room_peer *p = find_peer_by_id(ui, src);
     /* HARD VERIFICATION GATE: drop channel messages from unverified peers. */
-    if (!p || !p->pair.verified) return;
+    if (!p || !tc_pair_can_channel(&p->pair)) return;
     int idx = find_chan_tab(ui, cid);
     if (idx < 0) return;
     tc_sender_chain *sc = peer_get_chan_key(p, cid, 0);
@@ -1292,25 +1400,68 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             for (size_t i = 0; i < TC_MAX_PEERS; i++) {
                 const tc_room_peer *p = &ui->peers[i];
                 if (!p->used) continue;
-                if (p->pair.verified) {
+                char item[128];
+                if (p->pair.id_verified) {
                     const char *nm = p->display_nick[0] ? p->display_nick : "(syncing nick)";
-                    sb_printf(msg, sizeof(msg), &pos, " | %s (%s) [VERIFIED]", nm, p->short_id);
+                    (void)snprintf(item, sizeof(item), "%s (%s) [VERIFIED]", nm, p->short_id);
+                } else if (p->pair.room_verified) {
+                    const char *nm = p->display_nick[0] ? p->display_nick : "(syncing nick)";
+                    char sas[20];
+                    tc_format_sas(p->pair.sas, sas);
+                    (void)snprintf(item, sizeof(item), "%s (%s) [ROOM MEMBER | SAS %s]", nm, p->short_id, sas);
                 } else if (p->pair.state == TC_PAIR_ST_READY) {
                     char sas[20];
                     tc_format_sas(p->pair.sas, sas);
-                    sb_printf(msg, sizeof(msg), &pos, " | %s [UNVERIFIED: SAS %s]", p->short_id, sas);
+                    (void)snprintf(item, sizeof(item), "%s [UNVERIFIED: SAS %s]", p->short_id, sas);
                 } else {
-                    sb_printf(msg, sizeof(msg), &pos, " | %s [UNVERIFIED: (handshaking)]", p->short_id);
+                    (void)snprintf(item, sizeof(item), "%s [UNVERIFIED: (handshaking)]", p->short_id);
+                }
+                size_t ilen = strlen(item);
+                if (pos > 16u && pos + 3u + ilen > 900u) {
+                    msg[pos < sizeof(msg) ? pos : sizeof(msg) - 1u] = '\0';
+                    tc_ui_print_sys(ui, msg);
+                    pos = 0;
+                    sb_printf(msg, sizeof(msg), &pos, "peers (cont): %s", item);
+                } else {
+                    sb_printf(msg, sizeof(msg), &pos, " | %s", item);
                 }
             }
             msg[pos < sizeof(msg) ? pos : sizeof(msg) - 1u] = '\0';
             tc_ui_print_sys(ui, msg);
             return;
         }
+        if (cmd_len == 4 && strncmp(buf, "/sas", 4) == 0) {
+            if (!arg) { tc_ui_print_sys(ui, "usage: /sas <nick|#peer_id>"); return; }
+            char ref[32];
+            (void)snprintf(ref, sizeof(ref), "%s", arg);
+            char *sp = strchr(ref, ' ');
+            if (sp) *sp = '\0';
+            tc_room_peer *p = find_peer_by_ref(ui, ref);
+            if (!p) { tc_ui_print_sys(ui, "unknown peer (use /users to list peers)"); return; }
+            if (p->pair.state != TC_PAIR_ST_READY) { tc_ui_print_sys(ui, "peer handshake not yet complete"); return; }
+            const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
+            const char *st = p->pair.id_verified ? "VERIFIED" : (p->pair.room_verified ? "ROOM MEMBER" : "UNVERIFIED");
+            char sas[20];
+            tc_format_sas(p->pair.sas, sas);
+            (void)snprintf(msg, sizeof(msg), "%s (%s) [%s] | SAS %s", lbl, p->short_id, st, sas);
+            tc_ui_print_sys(ui, msg);
+            return;
+        }
+        if (cmd_len == 7 && strncmp(buf, "/invite", 7) == 0) {
+            if (ui->has_room_key && ui->share_invite[0]) {
+                (void)snprintf(msg, sizeof(msg), "Share room invite: %s", ui->share_invite);
+            } else if (ui->bare_invite[0]) {
+                (void)snprintf(msg, sizeof(msg), "Room invite (manual /verify mode): %s", ui->bare_invite);
+            } else {
+                (void)snprintf(msg, sizeof(msg), "no room invite available");
+            }
+            tc_ui_print_sys(ui, msg);
+            return;
+        }
         if (cmd_len == 7 && strncmp(buf, "/verify", 7) == 0) {
-            if (!arg) { tc_ui_print_sys(ui, "usage: /verify <#peer_id> <XXXX-XXXX-XXXX-XXXX>"); return; }
+            if (!arg) { tc_ui_print_sys(ui, "usage: /verify <#peer_id|nick> <XXXX-XXXX-XXXX-XXXX>"); return; }
             const char *sp = strchr(arg, ' ');
-            if (!sp) { tc_ui_print_sys(ui, "usage: /verify <#peer_id> <XXXX-XXXX-XXXX-XXXX>"); return; }
+            if (!sp) { tc_ui_print_sys(ui, "usage: /verify <#peer_id|nick> <XXXX-XXXX-XXXX-XXXX>"); return; }
             char ref[32];
             size_t rlen = (size_t)(sp - arg);
             if (rlen == 0 || rlen >= sizeof(ref)) { tc_ui_print_sys(ui, "invalid peer ref"); return; }
@@ -1320,9 +1471,13 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             tc_room_peer *p = find_peer_by_ref(ui, ref);
             if (!p) { tc_ui_print_sys(ui, "unknown peer (use /users to list peers)"); return; }
             if (p->pair.state != TC_PAIR_ST_READY) { tc_ui_print_sys(ui, "peer handshake not yet complete"); return; }
-            if (p->pair.verified) { tc_ui_print_sys(ui, "peer is already verified"); return; }
+            if (p->pair.id_verified) { tc_ui_print_sys(ui, "peer is already verified"); return; }
             if (!tc_verify_sas_input(p->pair.sas, code)) {
-                tc_ui_print_sys(ui, "verification FAILED: code does not match transcript SAS (peer remains UNVERIFIED)");
+                if (p->pair.room_verified) {
+                    tc_ui_print_sys(ui, "verification FAILED: code does not match transcript SAS (peer remains ROOM MEMBER)");
+                } else {
+                    tc_ui_print_sys(ui, "verification FAILED: code does not match transcript SAS (peer remains UNVERIFIED)");
+                }
                 return;
             }
             mark_peer_verified(ui, p, "out-of-band SAS");
@@ -1337,8 +1492,20 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             char *sp = strchr(ref, ' ');
             if (sp) *sp = '\0';
             tc_room_peer *p = find_peer_by_ref(ui, ref);
-            if (!p || !p->pair.verified) {
+            if (!p) {
                 tc_ui_print_sys(ui, "blocked: peer not found or UNVERIFIED — verify first with /verify <#id> <SAS>");
+                return;
+            }
+            if (!tc_pair_can_dm(&p->pair)) {
+                const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
+                if (p->pair.room_verified) {
+                    (void)snprintf(msg, sizeof(msg),
+                                   "blocked: peer %s (%s) is [ROOM MEMBER] — verify first with /verify %s <SAS> to enable /dm",
+                                   lbl, p->short_id, p->short_id);
+                    tc_ui_print_sys(ui, msg);
+                } else {
+                    tc_ui_print_sys(ui, "blocked: peer is UNVERIFIED — verify first with /verify <#id> <SAS>");
+                }
                 return;
             }
             const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
@@ -1368,12 +1535,12 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
                 p = find_peer_by_ref(ui, ref);
             } else {
                 for (size_t i = 0; i < TC_MAX_PEERS; i++) {
-                    if (ui->peers[i].used && ui->peers[i].pair.verified && ui->peers[i].dm_state == TC_DM_INCOMING) {
+                    if (ui->peers[i].used && tc_pair_can_dm(&ui->peers[i].pair) && ui->peers[i].dm_state == TC_DM_INCOMING) {
                         p = &ui->peers[i]; break;
                     }
                 }
             }
-            if (!p || !p->pair.verified || p->dm_state != TC_DM_INCOMING) {
+            if (!p || !tc_pair_can_dm(&p->pair) || p->dm_state != TC_DM_INCOMING) {
                 tc_ui_print_sys(ui, "no pending DM consent request from a verified peer");
                 return;
             }
@@ -1401,12 +1568,12 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
                 p = find_peer_by_ref(ui, ref);
             } else {
                 for (size_t i = 0; i < TC_MAX_PEERS; i++) {
-                    if (ui->peers[i].used && ui->peers[i].pair.verified && ui->peers[i].dm_state == TC_DM_INCOMING) {
+                    if (ui->peers[i].used && tc_pair_can_dm(&ui->peers[i].pair) && ui->peers[i].dm_state == TC_DM_INCOMING) {
                         p = &ui->peers[i]; break;
                     }
                 }
             }
-            if (!p || !p->pair.verified || p->dm_state != TC_DM_INCOMING) {
+            if (!p || !tc_pair_can_dm(&p->pair) || p->dm_state != TC_DM_INCOMING) {
                 tc_ui_print_sys(ui, "no pending DM request to decline");
                 return;
             }
@@ -1426,12 +1593,17 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
         }
         if (cmd_len == 6 && strncmp(buf, "/close", 6) == 0) {
             if (ui->cur_tab == 0) { tc_ui_print_sys(ui, "cannot close #general (use Ctrl-C to exit)"); return; }
-            tc_tui_tab *tab = &ui->tabs[ui->cur_tab];
+            if (ui->disconnected) {
+        tc_ui_print_sys(ui, "offline — waiting to reconnect (Ctrl-C to quit)");
+        return;
+    }
+
+    tc_tui_tab *tab = &ui->tabs[ui->cur_tab];
             if (!tab->is_dm) { part_channel(ui, tab->name); return; }
             char name[TC_CHAN_NAME_MAX + 8u];
             (void)snprintf(name, sizeof(name), "%s", tab->name);
             tc_room_peer *p = find_peer_by_id(ui, tab->peer_id);
-            if (p && p->pair.verified && p->dm_state != TC_DM_NONE) {
+            if (p && tc_pair_can_dm(&p->pair) && p->dm_state != TC_DM_NONE) {
                 p->dm_state = TC_DM_NONE;
                 uint8_t inner[1] = { TC_INNER_DM_CLOSE };
                 send_pair_inner(ui, p, inner, 1u);
@@ -1486,7 +1658,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             return;
         }
         if (cmd_len == 5 && strncmp(buf, "/help", 5) == 0) {
-            tc_ui_print_sys(ui, "commands: /join <#chan>, /part [#chan], /channels, /users, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down");
+            tc_ui_print_sys(ui, "commands: /join <#chan>, /part [#chan], /channels, /users, /sas <peer>, /invite, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down");
             return;
         }
         tc_ui_print_sys(ui, "unknown command (try /help)");
@@ -1497,6 +1669,11 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
     tc_sanitize_text((const uint8_t *)buf, len, clean, sizeof(clean));
     size_t clen = strlen(clean);
     if (clen == 0) return;
+
+    if (ui->disconnected) {
+        tc_ui_print_sys(ui, "offline — waiting to reconnect (Ctrl-C to quit)");
+        return;
+    }
 
     tc_tui_tab *tab = &ui->tabs[ui->cur_tab];
     if (!tab->is_dm) {
@@ -1523,9 +1700,9 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
 
     tc_room_peer *p = find_peer_by_id(ui, tab->peer_id);
     if (!p) { tc_ui_print_sys(ui, "peer is offline (use /close)"); return; }
-    /* HARD GATE: require BOTH independent verification AND explicit DM consent. */
-    if (!p->pair.verified) {
-        tc_ui_print_sys(ui, "blocked: peer is UNVERIFIED — verify first with /verify");
+    /* HARD GATE: require BOTH independent identity verification AND explicit DM consent. */
+    if (!tc_pair_can_dm(&p->pair)) {
+        tc_ui_print_sys(ui, "blocked: peer is not identity-verified — verify first with /verify");
         return;
     }
     if (p->dm_state == TC_DM_OUTGOING) {

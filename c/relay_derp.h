@@ -11,6 +11,7 @@ extern "C" {
 typedef struct tc_derp tc_derp;
 
 int tc_derp_open(tc_derp **out, const char *host, const char *port, const char *ca_file);
+int tc_derp_open_with_key(tc_derp **out, const char *host, const char *port, const char *ca_file, const uint8_t *priv_key);
 int tc_derp_key(tc_derp *c, uint8_t out[32]);
 int tc_derp_send(tc_derp *c, const uint8_t peer[32], const uint8_t *packet, size_t len);
 /* Borrow for polling only.  The relay object retains ownership. */

@@ -1,4 +1,4 @@
-import http.server, json, os, pathlib, re, select, ssl, subprocess, sys, tempfile, threading, time
+import base64, http.server, json, os, pathlib, re, select, ssl, stat, subprocess, sys, tempfile, threading, time
 
 os.umask(0o077)
 if len(sys.argv) != 4:
@@ -32,6 +32,26 @@ def read_until(proc, needle, buf_map, timeout=12):
         if needle in buf:
             return buf
     raise AssertionError(f"timeout waiting for {needle!r}; got {buf!r}")
+
+def wait_for_conditions(procs, predicates, buf_map, timeout=25):
+    """Drain stdout from all procs concurrently until all (proc, pred) succeed."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(pred(buf_map.get(p, b"")) for p, pred in predicates):
+            return
+        fds = [p.stdout for p in procs if p.poll() is None or p.stdout is not None]
+        open_procs = {p.stdout.fileno(): p for p in procs if p.stdout and not p.stdout.closed}
+        if not open_procs:
+            break
+        rem = min(0.1, max(0.01, deadline - time.monotonic()))
+        r, _, _ = select.select(list(open_procs.keys()), [], [], rem)
+        for fd in r:
+            p = open_procs[fd]
+            chunk = os.read(fd, 8192)
+            if chunk:
+                buf_map[p] = buf_map.get(p, b"") + chunk
+    failed = [(i, buf_map.get(p, b"")[-300:]) for i, (p, pred) in enumerate(predicates) if not pred(buf_map.get(p, b""))]
+    raise AssertionError(f"timeout waiting for multi-peer conditions; failed={failed!r}")
 
 with tempfile.TemporaryDirectory(prefix="tc4-interop.") as td:
     d = pathlib.Path(td)
@@ -80,8 +100,8 @@ with tempfile.TemporaryDirectory(prefix="tc4-interop.") as td:
         common = ["--relay-map", f"https://127.0.0.1:{mp.server_port}/derpmap.json", "--relay-ca-file", str(cert)]
 
         host = subprocess.Popen(
-            [host_bin, "host", "--password-file", str(pw), *common],
-            cwd=host_cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            [host_bin, "host", "--password-file", str(pw), "--no-save", *common],
+            cwd=host_cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
         invite = ready_line(host)
         assert invite.startswith(b"tc4.") and len(invite) == 148, f"invalid tc4 invite: {invite!r}"
@@ -233,11 +253,319 @@ with tempfile.TemporaryDirectory(prefix="tc4-interop.") as td:
                     p.kill()
                     p.wait(timeout=5)
 
+        # 4. Mixed Go + C 20-participant room using #<room_key> + 21st late joiner + DM upgrade
+        rk_b64 = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=")
+        assert len(rk_b64) == 43
+        share_invite = invite + b"#" + rk_b64
+        rk_tok = d / "invite_rk"
+        rk_tok.write_bytes(share_invite + b"\n")
+
+        peers20 = []
+        bufs4 = {}
+        late_peer = None
+        try:
+            for idx in range(1, 21):
+                nick = f"u{idx:02d}"
+                bin_path = join_bin if (idx % 2 == 1) else host_bin
+                p = subprocess.Popen(
+                    [bin_path, "join", "--nick", nick, "--invite-file", str(rk_tok), "--password-file", str(pw), *common],
+                    cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                )
+                peers20.append((nick, p))
+
+            all_p = [p for _, p in peers20]
+            # Wait until peer u01 sees all 19 other peers as [ROOM MEMBER] AND every peer sees u01 as [ROOM MEMBER].
+            preds = []
+            for idx in range(2, 21):
+                target = f"is u{idx:02d} [ROOM MEMBER]".encode()
+                preds.append((peers20[0][1], lambda b, t=target: t in b))
+            for idx in range(1, 20):
+                preds.append((peers20[idx][1], lambda b: b"is u01 [ROOM MEMBER]" in b))
+            wait_for_conditions(all_p, preds, bufs4, timeout=30)
+
+            # Give Sender Keys a short moment to settle across all 20 peers, then broadcast from u01 (0 /verify commands!).
+            time.sleep(0.35)
+            u01 = peers20[0][1]
+            u02 = peers20[1][1]
+            u01.stdin.write(b"ROOMKEY_BROADCAST_20\n")
+            u01.stdin.flush()
+            wait_for_conditions(
+                all_p,
+                [(p, lambda b: b"[#general] u01: ROOMKEY_BROADCAST_20" in b) for _, p in peers20[1:]],
+                bufs4, timeout=20
+            )
+
+            # Multi-party /join #ops between mixed Go and C room members with 0 /verify commands.
+            u01.stdin.write(b"/join #ops\n")
+            u01.stdin.flush()
+            u02.stdin.write(b"/join #ops\n")
+            u02.stdin.flush()
+            time.sleep(0.8)
+            u02.stdin.write(b"ROOMKEY_OPS_MSG\n")
+            u02.stdin.flush()
+            wait_for_conditions(all_p, [(u01, lambda b: b"[#ops] u02: ROOMKEY_OPS_MSG" in b)], bufs4, timeout=15)
+
+            # /invite reprints the copy-pasteable shareable invite.
+            u01.stdin.write(b"/invite\n")
+            u01.stdin.flush()
+            wait_for_conditions(all_p, [(u01, lambda b: (b"Share room invite: " + share_invite) in b)], bufs4, timeout=10)
+
+            # 21st late joiner receives new messages only (cannot decrypt earlier ROOMKEY_BROADCAST_20).
+            late_peer = subprocess.Popen(
+                [join_bin, "join", "--nick", "u21", "--invite-file", str(rk_tok), "--password-file", str(pw), *common],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            all_21 = all_p + [late_peer]
+            wait_for_conditions(
+                all_21,
+                [(u01, lambda b: b"is u21 [ROOM MEMBER]" in b),
+                 (late_peer, lambda b: b"is u01 [ROOM MEMBER]" in b)],
+                bufs4, timeout=20
+            )
+            time.sleep(0.35)
+            u01.stdin.write(b"/general\nLATE_JOINER_FRESH_MSG\n")
+            u01.stdin.flush()
+            wait_for_conditions(
+                all_21,
+                [(late_peer, lambda b: b"[#general] u01: LATE_JOINER_FRESH_MSG" in b)],
+                bufs4, timeout=15
+            )
+            assert b"ROOMKEY_BROADCAST_20" not in bufs4.get(late_peer, b""), "late joiner saw pre-join message!"
+
+            # Strict DM gate: [ROOM MEMBER] CANNOT /dm until upgraded via /verify <peer> <SAS>.
+            u01.stdin.write(b"/dm u02\n")
+            u01.stdin.flush()
+            wait_for_conditions(
+                all_21,
+                [(u01, lambda b: b"blocked:" in b and b"[ROOM MEMBER]" in b)],
+                bufs4, timeout=10
+            )
+            assert b"wants a PQ E2EE DM" not in bufs4.get(u02, b""), "DM offer leaked from ROOM MEMBER!"
+
+            # Upgrade u01 <-> u02 via /sas + /verify, then /dm + /accept succeeds!
+            u01.stdin.write(b"/sas u02\n")
+            u01.stdin.flush()
+            u02.stdin.write(b"/sas u01\n")
+            u02.stdin.flush()
+            sas_pat = re.compile(rb"u0[12] \(#[0-9a-f]{4}\) \[ROOM MEMBER\] \| SAS ([0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4})")
+            wait_for_conditions(
+                all_21,
+                [(u01, lambda b: sas_pat.search(b) is not None),
+                 (u02, lambda b: sas_pat.search(b) is not None)],
+                bufs4, timeout=10
+            )
+            sas_12 = sas_pat.search(bufs4[u01]).group(1)
+            sas_21 = sas_pat.search(bufs4[u02]).group(1)
+            assert sas_12 == sas_21, (sas_12, sas_21)
+
+            u01.stdin.write(b"/verify u02 " + sas_21 + b"\n")
+            u01.stdin.flush()
+            u02.stdin.write(b"/verify u01 " + sas_12 + b"\n")
+            u02.stdin.flush()
+            wait_for_conditions(
+                all_21,
+                [(u01, lambda b: b"verified (out-of-band SAS)" in b),
+                 (u02, lambda b: b"verified (out-of-band SAS)" in b)],
+                bufs4, timeout=10
+            )
+
+            u01.stdin.write(b"/dm u02\n")
+            u01.stdin.flush()
+            wait_for_conditions(all_21, [(u02, lambda b: b"wants a PQ E2EE DM" in b)], bufs4, timeout=10)
+            u02.stdin.write(b"/accept u01\n")
+            u02.stdin.flush()
+            wait_for_conditions(all_21, [(u01, lambda b: b"PQ E2EE DM active with u02" in b)], bufs4, timeout=10)
+            u01.stdin.write(b"UPGRADED_DM_SECRET\n")
+            u01.stdin.flush()
+            wait_for_conditions(all_21, [(u02, lambda b: b"[DM @u01] u01: UPGRADED_DM_SECRET" in b)], bufs4, timeout=10)
+
+            for p in all_21:
+                p.stdin.close()
+            for p in all_21:
+                p.wait(timeout=15)
+        finally:
+            for _, p in peers20:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+            if late_peer and late_peer.poll() is None:
+                late_peer.kill()
+                late_peer.wait(timeout=5)
+
+        # 5. Negative room-key tests: wrong room key & downgrade (no room key) both fail closed.
+        wrong_rk_b64 = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=")
+        while wrong_rk_b64 == rk_b64:
+            wrong_rk_b64 = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=")
+        wrong_rk_tok = d / "invite_wrong_rk"
+        wrong_rk_tok.write_bytes(invite + b"#" + wrong_rk_b64 + b"\n")
+
+        rk_good = subprocess.Popen(
+            [join_bin, "join", "--nick", "goodpeer", "--invite-file", str(rk_tok), "--password-file", str(pw), *common],
+            cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        rk_bad = subprocess.Popen(
+            [host_bin, "join", "--nick", "wrongkey", "--invite-file", str(wrong_rk_tok), "--password-file", str(pw), *common],
+            cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        rk_downgrade = subprocess.Popen(
+            [host_bin, "join", "--nick", "downgrad", "--invite-file", str(tok), "--password-file", str(pw), *common],
+            cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        try:
+            time.sleep(1.0)
+            rk_good.stdin.write(b"SECRET_ROOM_ONLY_MSG\n")
+            rk_good.stdin.flush()
+            rk_bad.stdin.write(b"WRONG_KEY_INJECTION\n")
+            rk_bad.stdin.flush()
+            rk_downgrade.stdin.write(b"DOWNGRADE_INJECTION\n")
+            rk_downgrade.stdin.flush()
+            time.sleep(0.8)
+            for p in (rk_good, rk_bad, rk_downgrade):
+                p.stdin.close()
+            good_out = rk_good.stdout.read()
+            bad_out = rk_bad.stdout.read()
+            down_out = rk_downgrade.stdout.read()
+            for p in (rk_good, rk_bad, rk_downgrade):
+                p.wait(timeout=10)
+            assert b"SECRET_ROOM_ONLY_MSG" not in bad_out and b"goodpeer" not in bad_out, f"wrong room key leaked: {bad_out!r}"
+            assert b"SECRET_ROOM_ONLY_MSG" not in down_out and b"goodpeer" not in down_out, f"downgrade peer leaked: {down_out!r}"
+            assert b"WRONG_KEY_INJECTION" not in good_out and b"wrongkey" not in good_out, f"wrong key peer injected: {good_out!r}"
+            assert b"DOWNGRADE_INJECTION" not in good_out and b"downgrad" not in good_out, f"downgrade peer injected: {good_out!r}"
+            assert b"[ROOM MEMBER]" not in good_out and b"[UNVERIFIED]" not in good_out, f"mismatched peers completed handshake: {good_out!r}"
+        finally:
+            for p in (rk_good, rk_bad, rk_downgrade):
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+
+        # 6. Host state persistence + host offline/restart + client auto-reconnect + cross-impl saved client session rejoin
+        host_state = d / "host.state"
+        cli_sess = d / "client.session"
+        host2 = subprocess.Popen(
+            [host_bin, "host", "--password-file", str(pw), "--state-file", str(host_state), *common],
+            cwd=host_cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        host2_resumed = None
+        ra = rb = rc_saved = None
+        try:
+            inv2 = ready_line(host2)
+            assert inv2.startswith(b"tc4.") and len(inv2) == 148, inv2
+            assert stat.S_IMODE(host_state.stat().st_mode) == 0o600
+            assert b"synthetic v4 relay test password" not in host_state.read_bytes(), "host state must never store password!"
+
+            rk2_tok = d / "invite_rk2"
+            rk2_tok.write_bytes(inv2 + b"#" + rk_b64 + b"\n")
+
+            ra = subprocess.Popen(
+                [join_bin, "join", "--nick", "ra", "--invite-file", str(rk2_tok),
+                 "--password-file", str(pw), "--session-file", str(cli_sess), *common],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            rb = subprocess.Popen(
+                [host_bin, "join", "--nick", "rb", "--invite-file", str(rk2_tok),
+                 "--password-file", str(pw), *common],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            bufs6 = {}
+            wait_for_conditions(
+                [ra, rb],
+                [(ra, lambda b: b"is rb [ROOM MEMBER]" in b),
+                 (rb, lambda b: b"is ra [ROOM MEMBER]" in b)],
+                bufs6, timeout=15
+            )
+            # Verify client session file saved with 0600 permissions and ZERO password stored.
+            assert cli_sess.exists() and stat.S_IMODE(cli_sess.stat().st_mode) == 0o600
+            assert b"synthetic v4 relay test password" not in cli_sess.read_bytes(), "client session must never store password!"
+
+            # Join #ops before host goes offline to verify channel auto-rejoin on reconnect.
+            ra.stdin.write(b"/join #ops\n")
+            ra.stdin.flush()
+            rb.stdin.write(b"/join #ops\n")
+            rb.stdin.flush()
+            time.sleep(0.3)
+
+            # Take host offline!
+            host2.terminate()
+            host2.wait(timeout=10)
+            host2 = None
+
+            wait_for_conditions(
+                [ra, rb],
+                [(ra, lambda b: b"disconnected from host" in b),
+                 (rb, lambda b: b"disconnected from host" in b)],
+                bufs6, timeout=15
+            )
+
+            # Resume host using the OPPOSITE binary (cross-impl Go <-> C host state resume!) with same password.
+            host2_resumed = subprocess.Popen(
+                [join_bin, "host", "--password-file", str(pw), "--state-file", str(host_state), *common],
+                cwd=host_cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            inv2_resumed = ready_line(host2_resumed)
+            assert inv2_resumed == inv2, f"resumed host invite mismatch: {inv2_resumed!r} != {inv2!r}"
+
+            # Both clients automatically reconnect, re-verify as [ROOM MEMBER], and re-join #ops!
+            wait_for_conditions(
+                [ra, rb],
+                [(ra, lambda b: b"reconnected as ra" in b),
+                 (rb, lambda b: b"reconnected as rb" in b)],
+                bufs6, timeout=20
+            )
+            # Wait for re-handshake after reconnect (count >= 2 occurrences of "is rb/ra [ROOM MEMBER]").
+            wait_for_conditions(
+                [ra, rb],
+                [(ra, lambda b: b.count(b"is rb [ROOM MEMBER]") >= 2),
+                 (rb, lambda b: b.count(b"is ra [ROOM MEMBER]") >= 2)],
+                bufs6, timeout=15
+            )
+            time.sleep(0.35)
+            ra.stdin.write(b"AFTER_RECONNECT_OPS\n")
+            ra.stdin.flush()
+            wait_for_conditions(
+                [ra, rb],
+                [(rb, lambda b: b"[#ops] ra: AFTER_RECONNECT_OPS" in b)],
+                bufs6, timeout=15
+            )
+
+            # Cross-impl saved client session rejoin: launch OPPOSITE binary using ONLY --session-file + --password-file!
+            rc_saved = subprocess.Popen(
+                [host_bin, "join", "--session-file", str(cli_sess), "--password-file", str(pw)],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            wait_for_conditions(
+                [ra, rb, rc_saved],
+                [(rc_saved, lambda b: b"is rb [ROOM MEMBER]" in b),
+                 (rb, lambda b: b"is ra#" in b or b.count(b"is ra") >= 3)],
+                bufs6, timeout=15
+            )
+            time.sleep(0.35)
+            rb.stdin.write(b"/general\nSAVED_SESSION_REJOIN_OK\n")
+            rb.stdin.flush()
+            wait_for_conditions(
+                [ra, rb, rc_saved],
+                [(rc_saved, lambda b: b"[#general] rb: SAVED_SESSION_REJOIN_OK" in b)],
+                bufs6, timeout=15
+            )
+
+            for p in (ra, rb, rc_saved):
+                p.stdin.close()
+            for p in (ra, rb, rc_saved):
+                p.wait(timeout=10)
+        finally:
+            for p in (ra, rb, rc_saved, host2, host2_resumed):
+                if p and p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+
         # Terminate host and inspect host stderr to verify blind-host & zero-IP-logging invariants.
         host.terminate()
         _, host_err = host.communicate(timeout=10)
-        for forbidden in (b"alice", b"bob", b"mallory", b"HELLO_GENERAL_V4", b"HELLO_OPS_CHANNEL",
-                          b"E2EE_CONSENTED_DM_V4", b"PREVERIFIED_ONLY_SECRET", b"127.0.0.1:"):
+        for forbidden in (b"alice", b"bob", b"mallory", b"u01", b"u21", b"goodpeer",
+                          b"HELLO_GENERAL_V4", b"HELLO_OPS_CHANNEL", b"E2EE_CONSENTED_DM_V4",
+                          b"PREVERIFIED_ONLY_SECRET", b"ROOMKEY_BROADCAST_20", b"ROOMKEY_OPS_MSG",
+                          b"LATE_JOINER_FRESH_MSG", b"UPGRADED_DM_SECRET", b"SECRET_ROOM_ONLY_MSG",
+                          b"AFTER_RECONNECT_OPS", b"SAVED_SESSION_REJOIN_OK",
+                          b"127.0.0.1:"):
             assert forbidden not in host_err, f"host stderr leaked {forbidden!r}: {host_err!r}"
         assert b"P2P" in host_err, f"expected P2P upgrade on loopback, host stderr={host_err!r}"
 
@@ -246,8 +574,8 @@ with tempfile.TemporaryDirectory(prefix="tc4-interop.") as td:
         assert not list(cli_cwd.iterdir()), f"client created files: {list(cli_cwd.iterdir())}"
 
         print(f"v4 interop matrix ({pathlib.Path(host_bin).name} host <-> {pathlib.Path(join_bin).name} client) PASSED: "
-              "tc4 invite, P2P-by-default w/ TLS exporter, hard verification gate, separate DM consent, "
-              "E2EE multi-party channels, preverified identities, blind host, zero disk history.")
+              "tc4 invite, room-key 20+1 peer scaling, fail-closed wrong-key/downgrade, host/client auto-reconnect & saved sessions, "
+              "P2P-by-default, hard verification gate, separate DM consent, E2EE multi-party channels, preverified identities, blind host, zero disk history.")
     finally:
         if host and host.poll() is None:
             host.terminate()

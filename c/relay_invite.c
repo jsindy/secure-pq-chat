@@ -44,3 +44,75 @@ int tc_invite_parse(const char *s, uint64_t now, tc_relay_invite *out) {
     return ok?0:-1;
 }
 
+int tc_room_key_encode(const uint8_t key[TC_ROOM_KEY_BYTES], char out[TC_ROOM_KEY_CHARS + 1]) {
+    if (!key || !out) return -1;
+    if (sodium_is_zero(key, TC_ROOM_KEY_BYTES)) return -1;
+    sodium_bin2base64(out, TC_ROOM_KEY_CHARS + 1, key, TC_ROOM_KEY_BYTES, B64_VARIANT);
+    return 0;
+}
+
+int tc_room_key_parse(const char *s, uint8_t out[TC_ROOM_KEY_BYTES]) {
+    if (!out) return -1;
+    sodium_memzero(out, TC_ROOM_KEY_BYTES);
+    if (!s || strlen(s) != TC_ROOM_KEY_CHARS) return -1;
+    uint8_t b[TC_ROOM_KEY_BYTES] = {0};
+    char reenc[TC_ROOM_KEY_CHARS + 1] = {0};
+    size_t n = 0;
+    const char *end = NULL;
+    int ok = sodium_base642bin(b, sizeof b, s, TC_ROOM_KEY_CHARS, NULL, &n, &end, B64_VARIANT) == 0 &&
+             n == TC_ROOM_KEY_BYTES && end == s + TC_ROOM_KEY_CHARS &&
+             !sodium_is_zero(b, TC_ROOM_KEY_BYTES);
+    if (ok) {
+        /* Enforce strict canonical base64url (reject non-zero trailing pad bits). */
+        sodium_bin2base64(reenc, sizeof reenc, b, sizeof b, B64_VARIANT);
+        ok = (sodium_memcmp(reenc, s, TC_ROOM_KEY_CHARS) == 0);
+    }
+    if (ok) memcpy(out, b, TC_ROOM_KEY_BYTES);
+    sodium_memzero(b, sizeof b);
+    sodium_memzero(reenc, sizeof reenc);
+    if (!ok) sodium_memzero(out, TC_ROOM_KEY_BYTES);
+    return ok ? 0 : -1;
+}
+
+int tc_invite_parse_with_room_key(const char *s, uint64_t now, tc_relay_invite *out,
+                                  uint8_t room_key_out[TC_ROOM_KEY_BYTES], int *has_room_key_out) {
+    if (!out || !room_key_out || !has_room_key_out) return -1;
+    sodium_memzero(out, sizeof *out);
+    sodium_memzero(room_key_out, TC_ROOM_KEY_BYTES);
+    *has_room_key_out = 0;
+    if (!s) return -1;
+    const char *hash = strchr(s, '#');
+    if (!hash) {
+        return tc_invite_parse(s, now, out);
+    }
+    size_t bare_len = (size_t)(hash - s);
+    if (bare_len != TC_RELAY_INVITE_CHARS) return -1;
+    char bare[TC_RELAY_INVITE_CHARS + 1];
+    memcpy(bare, s, TC_RELAY_INVITE_CHARS);
+    bare[TC_RELAY_INVITE_CHARS] = '\0';
+    int ok = (tc_invite_parse(bare, now, out) == 0) &&
+             (tc_room_key_parse(hash + 1, room_key_out) == 0);
+    sodium_memzero(bare, sizeof bare);
+    if (!ok) {
+        sodium_memzero(out, sizeof *out);
+        sodium_memzero(room_key_out, TC_ROOM_KEY_BYTES);
+        return -1;
+    }
+    *has_room_key_out = 1;
+    return 0;
+}
+
+int tc_invite_format_with_room_key(const char bare[TC_RELAY_INVITE_CHARS + 1],
+                                   const uint8_t room_key[TC_ROOM_KEY_BYTES],
+                                   char out[TC_RELAY_INVITE_WITH_KEY_CHARS + 1]) {
+    if (!bare || !room_key || !out || strlen(bare) != TC_RELAY_INVITE_CHARS) return -1;
+    char enc[TC_ROOM_KEY_CHARS + 1];
+    if (tc_room_key_encode(room_key, enc) != 0) return -1;
+    memcpy(out, bare, TC_RELAY_INVITE_CHARS);
+    out[TC_RELAY_INVITE_CHARS] = '#';
+    memcpy(out + TC_RELAY_INVITE_CHARS + 1, enc, TC_ROOM_KEY_CHARS);
+    out[TC_RELAY_INVITE_WITH_KEY_CHARS] = '\0';
+    sodium_memzero(enc, sizeof enc);
+    return 0;
+}
+

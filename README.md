@@ -10,9 +10,11 @@ Originally forked from [tailscale/tailcat](https://github.com/tailscale/tailcat)
 - **Double-Layer Post-Quantum Confidentiality**:
   - **Outer transport**: Mandatory TLS 1.3 (`X25519MLKEM768`) with pinned ephemeral Ed25519 host leaf certificates (`tc4.` invites).
   - **Inner E2EE**: Signed `X25519 + ML-KEM-768` pairwise channels and ratcheted **AES-256-GCM** Sender Keys for open IRC-style multi-party channels (`/join #chan`) and direct messages (`/dm`), with fixed-bucket padding and automatic Sender Key rotation on member leave.
-- **Hard Peer-Key Authentication Gate**: An unverified or changed peer key **never** receives nicknames, channel Sender Keys, or DM content. Peers verify independently via either:
-  - Out-of-band comparison of a transcript- and PQ-bound **64-bit verification code** (`/verify <#id> <XXXX-XXXX-XXXX-XXXX>`), or
-  - Preverified Ed25519 identity keys (`keygen-id`, `--identity-file`, `--trusted-peers`).
+- **Zero-File Room-Key Mode & 32-Peer Scaling**: Up to **32 concurrent peers** can join a room with **zero files passed around** and **zero manual `/verify` commands** for channels (including late joiners). Peer 1 generates a local 32-byte room key (`tc4.<invite>#<room_key>`, reprinted anytime with `/invite`), keeping the host 100% blind to both the room key and keyed channel IDs while automatically authenticating group peers as `[ROOM MEMBER]` via fail-closed HMAC-SHA256 proofs.
+- **Hard Peer-Key Authentication Gate & Strict DM Gate**:
+  - `[UNVERIFIED]` peers **never** receive nicknames, channel Sender Keys, or DM content.
+  - `[ROOM MEMBER]` peers automatically unlock multi-party channels (`#general`, `/join #ch`), while **`/dm` stays strictly blocked** until upgraded to `[VERIFIED]` via out-of-band `/verify <#id|nick> <XXXX-XXXX-XXXX-XXXX>` or `--trusted-peers`.
+- **Automatic Reconnection & Saved Sessions (`0600`, No Password on Disk)**: Both host and clients automatically reconnect across network/DERP outages with exponential backoff (clients keep their TUI, open channels, and rotate Sender Keys on reconnect; hosts keep the exact same `tc4.` invite). Interactive startups offer rejoining/resuming the last non-expired saved session (`~/.config/secure-pq-chat/`, `0600`, never saving the room password; override with `--session-file` / `--state-file` or disable with `--no-save`).
 - **Separate DM Consent**: Explicit `/dm <nick>` + `/accept` or `/decline` consent is required before any DM text is exchanged, strictly separate from peer verification.
 - **Direct-by-Default P2P with Encrypted Relay Fallback**: Bootstraps over verified HTTPS DERP relays and upgrades automatically to direct dual-stack IPv4/IPv6 UDP via STUN (so DERP sees zero chat traffic once direct UDP is active). P2P candidates travel inside inner PQ-TLS, UDP probes use per-peer TLS 1.3 exporter keys, local LAN interfaces are not scraped by default, and raw peer IPs are never printed.
 - **Minimal PII**: `--nick` is required (or prompted interactively on a TTY) with **no OS username lookup**.
@@ -66,8 +68,10 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 | Command / Key | Action |
 | --- | --- |
 | `<text>` | Send an E2EE message to the active tab (`#channel` or consented `@dm`, max 1024 bytes) |
-| `/users` or `/who` | List room peers with `[VERIFIED]` / `[UNVERIFIED]` status and verification codes |
-| `/verify <#id> <SAS>` | Verify a peer's 64-bit transcript-bound SAS code (`XXXX-XXXX-XXXX-XXXX`) |
+| `/users` or `/who` | List room peers with `[VERIFIED]`, `[ROOM MEMBER \| SAS ...]`, or `[UNVERIFIED]` status |
+| `/sas <nick\|#id>` | Show a peer's trust status and 64-bit transcript-bound SAS code |
+| `/invite` | Reprint the copy-pasteable `tc4.<invite>#<room_key>` shareable invite (for late joiners) |
+| `/verify <#id\|nick> <SAS>` | Verify an `[UNVERIFIED]` peer or upgrade a `[ROOM MEMBER]` to `[VERIFIED]` (unlocks `/dm`) |
 | `/join <#chan>` | Join or create an open IRC-style E2EE channel inside the room |
 | `/part [#chan]` | Leave a channel (rotates Sender Keys for remaining verified members) |
 | `/channels` | List currently joined channels |
@@ -86,6 +90,8 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 ```text
 --password-file <path>   Private (0600) file containing the room join password
 --region <id>            Relay region ID from the trusted relay map (default: 301)
+--state-file <path>      Optional 0600 file to save/resume host identity & invite (never saves password)
+--no-save                Disable loading/saving host state file
 --relay-map <url>        Custom HTTPS relay map URL
 --relay-ca-file <path>   Optional CA PEM bundle for a private relay/map
 --relay-only             Disable direct UDP P2P and stay on encrypted DERP relay
@@ -96,8 +102,10 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 
 ```text
 --nick <name>            Display nickname (required; never derived from OS username)
---invite-file <path>     Private (0600) file containing the tc4. invite token
+--invite-file <path>     Private (0600) file containing tc4.<invite> or tc4.<invite>#<room_key>
 --password-file <path>   Private (0600) file containing the room join password
+--session-file <path>    Optional 0600 file to save/resume join settings (never saves password)
+--no-save                Disable loading/saving client session file
 --identity-file <path>   Optional 0600 Ed25519 seed file (default: ephemeral in memory)
 --trusted-peers <path>   Optional 0600 file of preverified Ed25519 public keys (hex)
 --relay-map <url>        Custom HTTPS relay map URL (must match host)

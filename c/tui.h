@@ -2,15 +2,16 @@
 #define TC_TUI_H
 
 #include "e2ee.h"
+#include "relay_invite.h"
 #include "secret.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <termios.h>
 
-#define TC_MAX_PEERS     16u
+#define TC_MAX_PEERS     32u
 #define TC_MAX_TABS      16u
 #define TC_TAB_LINES     128u
-#define TC_MAX_SEEN_NICK 64u
+#define TC_MAX_SEEN_NICK 128u
 #define TC_HIST_MAX      32u
 
 enum {
@@ -80,6 +81,7 @@ typedef struct {
     int active;
     int use_color;
     int is_p2p;
+    int disconnected;
     int rows;
     int cols;
     int esc_state;
@@ -99,6 +101,10 @@ typedef struct {
     uint8_t my_peer_id[TC_PEER_ID_LEN];
     tc_local_identity *local_id;
     const tc_trusted_peers *trusted;
+    int has_room_key;
+    uint8_t room_key[TC_ROOM_KEY_BYTES];
+    char bare_invite[TC_RELAY_INVITE_CHARS + 1u];
+    char share_invite[TC_RELAY_INVITE_WITH_KEY_CHARS + 1u];
     tc_send_frame_fn send_fn;
     void *send_ctx;
 
@@ -129,9 +135,14 @@ void tc_ui_init(tc_client_ui *ui,
                 const uint8_t my_peer_id[TC_PEER_ID_LEN],
                 tc_local_identity *local_id,
                 const tc_trusted_peers *trusted,
+                const uint8_t *room_key,
+                const char *bare_invite,
                 tc_send_frame_fn send_fn,
                 void *send_ctx);
 void tc_ui_cleanup(tc_client_ui *ui);
+void tc_ui_on_disconnect(tc_client_ui *ui);
+void tc_ui_on_reconnect(tc_client_ui *ui, const uint8_t new_peer_id[TC_PEER_ID_LEN],
+                        tc_send_frame_fn send_fn, void *send_ctx);
 void tc_ui_resize(tc_client_ui *ui);
 void tc_ui_set_transport(tc_client_ui *ui, int is_p2p);
 void tc_ui_print_sys_tab(tc_client_ui *ui, size_t tab_idx, const char *msg);

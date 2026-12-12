@@ -26,7 +26,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define P2P_MAX_PEERS     16
+#define P2P_MAX_PEERS     32
 #define P2P_MAX_ADV_CANDS 8
 #define P2P_MAX_CANDS     16
 #define P2P_PROBE_LEN     88u

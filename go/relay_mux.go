@@ -10,11 +10,11 @@ import (
 )
 
 const (
-	relayMuxMaxPeers      = 16
+	relayMuxMaxPeers      = 32
 	relayMuxMaxTombstones = 256
 	relayMuxSendTimeout   = 2 * time.Second
-	relayMuxInboundQueue  = 64
-	relayMuxEventQueue    = 64
+	relayMuxInboundQueue  = 256
+	relayMuxEventQueue    = 256
 )
 
 var (

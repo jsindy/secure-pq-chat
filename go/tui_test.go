@@ -236,3 +236,126 @@ func TestTUIFocusNotificationsPrivacyAndModes(t *testing.T) {
 		t.Fatalf("expected silence when non-TTY, got %q", out.String())
 	}
 }
+
+func TestTUIRoomMemberTrustDMGateAndInvite(t *testing.T) {
+	idA, err := newLocalIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idA.Clear()
+	idB, err := newLocalIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idB.Clear()
+
+	peerA := [e2eePeerIDLen]byte{0x99, 0xaa, 1, 2, 3, 4, 5, 6}
+	peerB := [e2eePeerIDLen]byte{0x11, 0xbb, 1, 2, 3, 4, 5, 6}
+	var rk [relayRoomKeyBytes]byte
+	for i := range rk {
+		rk[i] = byte(i + 7)
+	}
+	const bare = "tc4.BAAAKgAAAABlU_8QAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g"
+
+	var outA, outB bytes.Buffer
+	var sentA, sentB []outFrame
+	uiA := newClientUI(nil, &outA, "alice", peerA, idA, nil, &rk, []byte(bare), func(ft byte, body []byte) error {
+		sentA = append(sentA, outFrame{ft: ft, body: append([]byte(nil), body...)})
+		return nil
+	})
+	defer uiA.Close()
+	uiB := newClientUI(nil, &outB, "bob", peerB, idB, nil, &rk, []byte(bare), func(ft byte, body []byte) error {
+		sentB = append(sentB, outFrame{ft: ft, body: append([]byte(nil), body...)})
+		return nil
+	})
+	defer uiB.Close()
+
+	// Route pairwise handshake via HandlePeerJoin + HandlePairHS.
+	joinB := append(append([]byte(nil), peerB[:]...), idB.EncodePrekeyBundle()...)
+	joinA := append(append([]byte(nil), peerA[:]...), idA.EncodePrekeyBundle()...)
+	uiA.HandlePeerJoin(joinB)
+	uiB.HandlePeerJoin(joinA)
+
+	// Downgrade injection (classic 0x01) must be ignored fail-closed.
+	classicFake := make([]byte, e2eePeerIDLen+1+e2eePairInitLen)
+	copy(classicFake[:e2eePeerIDLen], peerA[:])
+	classicFake[e2eePeerIDLen] = pairSubInit
+	uiB.HandlePairHS(classicFake)
+
+	// Pump frames between A and B.
+	pump := func() {
+		for round := 0; round < 6; round++ {
+			aBatch := sentA
+			sentA = nil
+			for _, f := range aBatch {
+				if f.ft == relayFramePairHS {
+					fwd := append([]byte(nil), f.body...)
+					copy(fwd[:e2eePeerIDLen], peerA[:])
+					uiB.HandlePairHS(fwd)
+				} else if f.ft == relayFramePairMsg {
+					fwd := append([]byte(nil), f.body...)
+					copy(fwd[:e2eePeerIDLen], peerA[:])
+					uiB.HandlePairMsg(fwd)
+				}
+			}
+			bBatch := sentB
+			sentB = nil
+			for _, f := range bBatch {
+				if f.ft == relayFramePairHS {
+					fwd := append([]byte(nil), f.body...)
+					copy(fwd[:e2eePeerIDLen], peerB[:])
+					uiA.HandlePairHS(fwd)
+				} else if f.ft == relayFramePairMsg {
+					fwd := append([]byte(nil), f.body...)
+					copy(fwd[:e2eePeerIDLen], peerB[:])
+					uiA.HandlePairMsg(fwd)
+				}
+			}
+		}
+	}
+	pump()
+
+	if !strings.Contains(outA.String(), "[ROOM MEMBER]") || !strings.Contains(outA.String(), "is bob [ROOM MEMBER]") {
+		t.Fatalf("expected bob as [ROOM MEMBER] on alice, got: %s", outA.String())
+	}
+
+	// /invite prints shareable tc4.<invite>#<room_key>.
+	outA.Reset()
+	if err := uiA.SubmitLine([]byte("/invite")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outA.String(), "Share room invite: "+bare+"#"+encodeRoomKey(rk)) {
+		t.Fatalf("unexpected /invite output: %s", outA.String())
+	}
+
+	// /dm MUST be blocked for [ROOM MEMBER].
+	outA.Reset()
+	if err := uiA.SubmitLine([]byte("/dm bob")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outA.String(), "blocked:") || !strings.Contains(outA.String(), "[ROOM MEMBER]") {
+		t.Fatalf("expected /dm blocked for ROOM MEMBER, got: %s", outA.String())
+	}
+
+	// Upgrade via /verify bob <SAS> -> /dm then succeeds!
+	sasStr := formatSASCode(uiA.peers[peerB].pair.sas)
+	outA.Reset()
+	if err := uiA.SubmitLine([]byte("/verify bob " + sasStr)); err != nil {
+		t.Fatal(err)
+	}
+	if err := uiB.SubmitLine([]byte("/verify alice " + sasStr)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outA.String(), "verified (out-of-band SAS)") {
+		t.Fatalf("expected /verify upgrade on alice, got: %s", outA.String())
+	}
+	outA.Reset()
+	outB.Reset()
+	if err := uiA.SubmitLine([]byte("/dm bob")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+	if !strings.Contains(outB.String(), "wants a PQ E2EE DM") {
+		t.Fatalf("expected DM offer after /verify upgrade, got: %s", outB.String())
+	}
+}

@@ -11,20 +11,26 @@
 
 static const size_t BUCKETS[5] = { 128u, 256u, 512u, 1024u, 1536u };
 
-static const uint8_t DOM_PREKEY[14]       = "tc4-prekey-v1";
-static const uint8_t DOM_SAS_COMMIT[15]   = "tc4-sas-commit";
-static const uint8_t DOM_PAIR_TH[12]      = "tc4-pair-v1";
-static const uint8_t DOM_PAIR_ACK_TH[16]  = "tc4-pair-ack-v1";
-static const uint8_t DOM_PAIR_INIT_SIG[17]= "tc4-pair-init-v1";
-static const uint8_t DOM_PAIR_RESP_SIG[17]= "tc4-pair-resp-v1";
-static const uint8_t DOM_PAIR_I2R[8]      = { 't','c','4','-','i','2','r',0x01 };
-static const uint8_t DOM_PAIR_R2I[8]      = { 't','c','4','-','r','2','i',0x01 };
-static const uint8_t DOM_PAIR_SAS[8]      = { 't','c','4','-','s','a','s',0x01 };
-static const uint8_t DOM_RATCHET_MSG[8]   = { 't','c','4','-','m','s','g',0x01 };
-static const uint8_t DOM_RATCHET_CHAIN[10]= { 't','c','4','-','c','h','a','i','n',0x01 };
-static const uint8_t DOM_PAIR_MSG_AAD[13] = "tc4-pair-msg";
-static const uint8_t DOM_CHAN_MSG_AAD[13] = "tc4-chan-msg";
-static const uint8_t DOM_CHAN_ID[9]       = "tc4-chan";
+static const uint8_t DOM_PREKEY[14]           = "tc4-prekey-v1";
+static const uint8_t DOM_SAS_COMMIT[15]       = "tc4-sas-commit";
+static const uint8_t DOM_PAIR_TH[12]          = "tc4-pair-v1";
+static const uint8_t DOM_PAIR_ACK_TH[16]      = "tc4-pair-ack-v1";
+static const uint8_t DOM_PAIR_RK_TH[15]       = "tc4-pair-rk-v1";
+static const uint8_t DOM_PAIR_RK_ACK_TH[19]   = "tc4-pair-rk-ack-v1";
+static const uint8_t DOM_ROOM_CTX[13]         = { 't','c','4','-','r','o','o','m','-','c','t','x',0x01 };
+static const uint8_t DOM_RK_ACK_PROOF[11]     = { 't','c','4','-','r','k','-','a','c','k',0x01 };
+static const uint8_t DOM_RK_CONFIRM_PROOF[15] = { 't','c','4','-','r','k','-','c','o','n','f','i','r','m',0x01 };
+static const uint8_t DOM_PAIR_INIT_SIG[17]    = "tc4-pair-init-v1";
+static const uint8_t DOM_PAIR_RESP_SIG[17]    = "tc4-pair-resp-v1";
+static const uint8_t DOM_PAIR_I2R[8]          = { 't','c','4','-','i','2','r',0x01 };
+static const uint8_t DOM_PAIR_R2I[8]          = { 't','c','4','-','r','2','i',0x01 };
+static const uint8_t DOM_PAIR_SAS[8]          = { 't','c','4','-','s','a','s',0x01 };
+static const uint8_t DOM_RATCHET_MSG[8]       = { 't','c','4','-','m','s','g',0x01 };
+static const uint8_t DOM_RATCHET_CHAIN[10]    = { 't','c','4','-','c','h','a','i','n',0x01 };
+static const uint8_t DOM_PAIR_MSG_AAD[13]     = "tc4-pair-msg";
+static const uint8_t DOM_CHAN_MSG_AAD[13]     = "tc4-chan-msg";
+static const uint8_t DOM_CHAN_ID[9]           = "tc4-chan";
+static const uint8_t DOM_CHAN_KEY[13]         = { 't','c','4','-','c','h','a','n','-','k','e','y',0x01 };
 
 static void put_be16(uint8_t p[2], uint16_t v) {
     p[0] = (uint8_t)(v >> 8);
@@ -72,7 +78,7 @@ static int ratchet_step(const uint8_t chain[32], uint8_t msg_key[32], uint8_t ne
     return 0;
 }
 
-void tc_compute_channel_id(const char *name, uint8_t out[TC_CHAN_ID_LEN]) {
+void tc_compute_channel_id_keyed(const char *name, const uint8_t *room_key, uint8_t out[TC_CHAN_ID_LEN]) {
     uint8_t low[TC_CHAN_NAME_MAX];
     size_t n = strlen(name);
     if (n > TC_CHAN_NAME_MAX) n = TC_CHAN_NAME_MAX;
@@ -81,19 +87,36 @@ void tc_compute_channel_id(const char *name, uint8_t out[TC_CHAN_ID_LEN]) {
         if (c >= 'A' && c <= 'Z') c = (uint8_t)(c - 'A' + 'a');
         low[i] = c;
     }
-    EVP_MD_CTX *md = EVP_MD_CTX_new();
     uint8_t sum[32];
     memset(sum, 0, sizeof(sum));
-    unsigned int slen = 0;
-    if (md) {
-        if (EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1 &&
-            EVP_DigestUpdate(md, DOM_CHAN_ID, sizeof(DOM_CHAN_ID)) == 1 &&
-            EVP_DigestUpdate(md, low, n) == 1) {
-            (void)EVP_DigestFinal_ex(md, sum, &slen);
+    if (room_key) {
+        uint8_t chan_key[32];
+        uint8_t msg[sizeof(DOM_CHAN_ID) + TC_CHAN_NAME_MAX];
+        memcpy(msg, DOM_CHAN_ID, sizeof(DOM_CHAN_ID));
+        memcpy(msg + sizeof(DOM_CHAN_ID), low, n);
+        if (hmac_sha256(room_key, DOM_CHAN_KEY, sizeof(DOM_CHAN_KEY), chan_key) == 0) {
+            (void)hmac_sha256(chan_key, msg, sizeof(DOM_CHAN_ID) + n, sum);
         }
-        EVP_MD_CTX_free(md);
+        OPENSSL_cleanse(chan_key, sizeof(chan_key));
+        OPENSSL_cleanse(msg, sizeof(msg));
+    } else {
+        EVP_MD_CTX *md = EVP_MD_CTX_new();
+        unsigned int slen = 0;
+        if (md) {
+            if (EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1 &&
+                EVP_DigestUpdate(md, DOM_CHAN_ID, sizeof(DOM_CHAN_ID)) == 1 &&
+                EVP_DigestUpdate(md, low, n) == 1) {
+                (void)EVP_DigestFinal_ex(md, sum, &slen);
+            }
+            EVP_MD_CTX_free(md);
+        }
     }
     memcpy(out, sum, TC_CHAN_ID_LEN);
+    OPENSSL_cleanse(sum, sizeof(sum));
+}
+
+void tc_compute_channel_id(const char *name, uint8_t out[TC_CHAN_ID_LEN]) {
+    tc_compute_channel_id_keyed(name, NULL, out);
 }
 
 void tc_format_sas(const uint8_t sas[8], char out[20]) {
@@ -329,34 +352,47 @@ static int compute_pair_th(const uint8_t init_peer_id[TC_PEER_ID_LEN],
                            const uint8_t resp_mlkem_ek[TC_MLKEM_EK_LEN],
                            const uint8_t mlkem_ct[TC_MLKEM_CT_LEN],
                            const uint8_t commit_init[32],
+                           const uint8_t *room_key,
                            uint8_t th_out[32]) {
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     if (!md) return -1;
     unsigned int olen = 0;
-    int ok = EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1 &&
-             EVP_DigestUpdate(md, DOM_PAIR_TH, sizeof(DOM_PAIR_TH)) == 1 &&
-             EVP_DigestUpdate(md, init_peer_id, TC_PEER_ID_LEN) == 1 &&
-             EVP_DigestUpdate(md, resp_peer_id, TC_PEER_ID_LEN) == 1 &&
-             EVP_DigestUpdate(md, init_id_pub, 32u) == 1 &&
-             EVP_DigestUpdate(md, resp_id_pub, 32u) == 1 &&
-             EVP_DigestUpdate(md, init_xpub, 32u) == 1 &&
-             EVP_DigestUpdate(md, resp_xpub, 32u) == 1 &&
-             EVP_DigestUpdate(md, resp_mlkem_ek, TC_MLKEM_EK_LEN) == 1 &&
-             EVP_DigestUpdate(md, mlkem_ct, TC_MLKEM_CT_LEN) == 1 &&
-             EVP_DigestUpdate(md, commit_init, 32u) == 1 &&
-             EVP_DigestFinal_ex(md, th_out, &olen) == 1 && olen == 32u;
+    int ok = (EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1);
+    if (ok && room_key) {
+        uint8_t room_ctx[32];
+        ok = (hmac_sha256(room_key, DOM_ROOM_CTX, sizeof(DOM_ROOM_CTX), room_ctx) == 0) &&
+             (EVP_DigestUpdate(md, DOM_PAIR_RK_TH, sizeof(DOM_PAIR_RK_TH)) == 1) &&
+             (EVP_DigestUpdate(md, room_ctx, sizeof(room_ctx)) == 1);
+        OPENSSL_cleanse(room_ctx, sizeof(room_ctx));
+    } else if (ok) {
+        ok = (EVP_DigestUpdate(md, DOM_PAIR_TH, sizeof(DOM_PAIR_TH)) == 1);
+    }
+    ok = ok &&
+         EVP_DigestUpdate(md, init_peer_id, TC_PEER_ID_LEN) == 1 &&
+         EVP_DigestUpdate(md, resp_peer_id, TC_PEER_ID_LEN) == 1 &&
+         EVP_DigestUpdate(md, init_id_pub, 32u) == 1 &&
+         EVP_DigestUpdate(md, resp_id_pub, 32u) == 1 &&
+         EVP_DigestUpdate(md, init_xpub, 32u) == 1 &&
+         EVP_DigestUpdate(md, resp_xpub, 32u) == 1 &&
+         EVP_DigestUpdate(md, resp_mlkem_ek, TC_MLKEM_EK_LEN) == 1 &&
+         EVP_DigestUpdate(md, mlkem_ct, TC_MLKEM_CT_LEN) == 1 &&
+         EVP_DigestUpdate(md, commit_init, 32u) == 1 &&
+         EVP_DigestFinal_ex(md, th_out, &olen) == 1 && olen == 32u;
     EVP_MD_CTX_free(md);
     return ok ? 0 : -1;
 }
 
 static int compute_pair_ack_th(const uint8_t th1[32],
                                const uint8_t resp_nonce[TC_PAIR_NONCE_LEN],
+                               int use_room_key,
                                uint8_t th2_out[32]) {
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     if (!md) return -1;
     unsigned int olen = 0;
+    const uint8_t *dom = use_room_key ? DOM_PAIR_RK_ACK_TH : DOM_PAIR_ACK_TH;
+    size_t dom_len = use_room_key ? sizeof(DOM_PAIR_RK_ACK_TH) : sizeof(DOM_PAIR_ACK_TH);
     int ok = EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1 &&
-             EVP_DigestUpdate(md, DOM_PAIR_ACK_TH, sizeof(DOM_PAIR_ACK_TH)) == 1 &&
+             EVP_DigestUpdate(md, dom, dom_len) == 1 &&
              EVP_DigestUpdate(md, th1, 32u) == 1 &&
              EVP_DigestUpdate(md, resp_nonce, TC_PAIR_NONCE_LEN) == 1 &&
              EVP_DigestFinal_ex(md, th2_out, &olen) == 1 && olen == 32u;
@@ -364,16 +400,56 @@ static int compute_pair_ack_th(const uint8_t th1[32],
     return ok ? 0 : -1;
 }
 
+static int compute_rk_ack_proof(const uint8_t prk[32],
+                                const uint8_t init_peer_id[TC_PEER_ID_LEN],
+                                const uint8_t resp_peer_id[TC_PEER_ID_LEN],
+                                const uint8_t th2[32],
+                                uint8_t out[32]) {
+    uint8_t msg[sizeof(DOM_RK_ACK_PROOF) + TC_PEER_ID_LEN + TC_PEER_ID_LEN + 32u];
+    size_t off = 0;
+    memcpy(msg + off, DOM_RK_ACK_PROOF, sizeof(DOM_RK_ACK_PROOF)); off += sizeof(DOM_RK_ACK_PROOF);
+    memcpy(msg + off, init_peer_id, TC_PEER_ID_LEN); off += TC_PEER_ID_LEN;
+    memcpy(msg + off, resp_peer_id, TC_PEER_ID_LEN); off += TC_PEER_ID_LEN;
+    memcpy(msg + off, th2, 32u);
+    int rc = hmac_sha256(prk, msg, sizeof(msg), out);
+    OPENSSL_cleanse(msg, sizeof(msg));
+    return rc;
+}
+
+static int compute_rk_confirm_proof(const uint8_t prk[32],
+                                    const uint8_t init_peer_id[TC_PEER_ID_LEN],
+                                    const uint8_t resp_peer_id[TC_PEER_ID_LEN],
+                                    const uint8_t th2[32],
+                                    const uint8_t init_nonce[TC_PAIR_NONCE_LEN],
+                                    uint8_t out[32]) {
+    uint8_t msg[sizeof(DOM_RK_CONFIRM_PROOF) + TC_PEER_ID_LEN + TC_PEER_ID_LEN + 32u + TC_PAIR_NONCE_LEN];
+    size_t off = 0;
+    memcpy(msg + off, DOM_RK_CONFIRM_PROOF, sizeof(DOM_RK_CONFIRM_PROOF)); off += sizeof(DOM_RK_CONFIRM_PROOF);
+    memcpy(msg + off, init_peer_id, TC_PEER_ID_LEN); off += TC_PEER_ID_LEN;
+    memcpy(msg + off, resp_peer_id, TC_PEER_ID_LEN); off += TC_PEER_ID_LEN;
+    memcpy(msg + off, th2, 32u); off += 32u;
+    memcpy(msg + off, init_nonce, TC_PAIR_NONCE_LEN);
+    int rc = hmac_sha256(prk, msg, sizeof(msg), out);
+    OPENSSL_cleanse(msg, sizeof(msg));
+    return rc;
+}
+
 static int derive_pair_prk_and_chains(const uint8_t th2[32],
                                       const uint8_t ss_x[32], const uint8_t ss_m[32],
+                                      const uint8_t *room_key,
                                       int is_initiator,
                                       uint8_t prk_out[32],
                                       uint8_t tx_out[32], uint8_t rx_out[32]) {
-    uint8_t ikm[64], prk[32], i2r[32], r2i[32];
+    uint8_t ikm[96], prk[32], i2r[32], r2i[32];
     memcpy(ikm, ss_x, 32u);
     memcpy(ikm + 32u, ss_m, 32u);
+    size_t ikm_len = 64u;
+    if (room_key) {
+        memcpy(ikm + 64u, room_key, 32u);
+        ikm_len = 96u;
+    }
     int rc = -1;
-    if (hmac_sha256(th2, ikm, sizeof(ikm), prk) == 0 &&
+    if (hmac_sha256(th2, ikm, ikm_len, prk) == 0 &&
         hmac_sha256(prk, DOM_PAIR_I2R, sizeof(DOM_PAIR_I2R), i2r) == 0 &&
         hmac_sha256(prk, DOM_PAIR_R2I, sizeof(DOM_PAIR_R2I), r2i) == 0) {
         memcpy(prk_out, prk, 32u);
@@ -409,6 +485,14 @@ static int derive_pair_sas(const uint8_t prk[32],
     return rc;
 }
 
+int tc_pair_can_channel(const tc_pair_session *p) {
+    return (p && p->state == TC_PAIR_ST_READY && (p->room_verified || p->id_verified)) ? 1 : 0;
+}
+
+int tc_pair_can_dm(const tc_pair_session *p) {
+    return (p && p->state == TC_PAIR_ST_READY && p->id_verified) ? 1 : 0;
+}
+
 void tc_pair_session_clear(tc_pair_session *p) {
     if (!p) return;
     OPENSSL_cleanse(p, sizeof(*p));
@@ -419,6 +503,7 @@ int tc_pair_initiate(tc_pair_session *p,
                      const uint8_t local_peer_id[TC_PEER_ID_LEN],
                      const uint8_t peer_id[TC_PEER_ID_LEN],
                      const tc_peer_bundle *bundle,
+                     const uint8_t *room_key,
                      uint8_t out_init[TC_PAIR_INIT_LEN]) {
     if (!p || !local || !bundle || !out_init) return -1;
     tc_peer_bundle bcopy = *bundle;
@@ -449,7 +534,7 @@ int tc_pair_initiate(tc_pair_session *p,
         ct_len == TC_MLKEM_CT_LEN && ss_m_len == 32u &&
         compute_sas_commit(init_nonce, commit_init) == 0 &&
         compute_pair_th(local_peer_id, peer_id, local->id_pub, bundle->id_pub,
-                        init_xpub, bundle->x25519_pub, bundle->mlkem_ek, mlkem_ct, commit_init, th1) == 0) {
+                        init_xpub, bundle->x25519_pub, bundle->mlkem_ek, mlkem_ct, commit_init, room_key, th1) == 0) {
         uint8_t smsg[sizeof(DOM_PAIR_INIT_SIG) + 32u];
         memcpy(smsg, DOM_PAIR_INIT_SIG, sizeof(DOM_PAIR_INIT_SIG));
         memcpy(smsg + sizeof(DOM_PAIR_INIT_SIG), th1, 32u);
@@ -458,6 +543,7 @@ int tc_pair_initiate(tc_pair_session *p,
             memcpy(p->peer_id, peer_id, TC_PEER_ID_LEN);
             p->peer_bundle = *bundle;
             p->is_initiator = 1;
+            p->use_room_key = (room_key != NULL);
             memcpy(p->pending_th1, th1, 32u);
             memcpy(p->pending_init_nonce, init_nonce, TC_PAIR_NONCE_LEN);
             memcpy(p->pending_ss_x, ss_x, 32u);
@@ -501,8 +587,12 @@ int tc_pair_respond(tc_pair_session *p,
                     const uint8_t peer_id[TC_PEER_ID_LEN],
                     const tc_peer_bundle *bundle,
                     const uint8_t *init_body, size_t init_len,
-                    uint8_t out_ack[TC_PAIR_ACK_LEN]) {
-    if (!p || !local || !bundle || !init_body || init_len != TC_PAIR_INIT_LEN || !out_ack) return -1;
+                    const uint8_t *room_key,
+                    uint8_t *out_ack, size_t out_ack_cap, size_t *out_ack_len) {
+    int use_rk = (room_key != NULL);
+    size_t want_out = use_rk ? TC_PAIR_ACK_RK_LEN : TC_PAIR_ACK_LEN;
+    if (!p || !local || !bundle || !init_body || init_len != TC_PAIR_INIT_LEN ||
+        !out_ack || out_ack_cap < want_out || !out_ack_len) return -1;
     if (p->state != TC_PAIR_ST_NONE) return -1;
     tc_peer_bundle bcopy = *bundle;
     bundle = &bcopy;
@@ -514,7 +604,7 @@ int tc_pair_respond(tc_pair_session *p,
 
     uint8_t th1[32], th2[32];
     if (compute_pair_th(peer_id, local_peer_id, bundle->id_pub, local->id_pub,
-                        init_xpub, local->x25519_pub, local->mlkem_ek, mlkem_ct, commit_init, th1) != 0) {
+                        init_xpub, local->x25519_pub, local->mlkem_ek, mlkem_ct, commit_init, room_key, th1) != 0) {
         return -1;
     }
     uint8_t vmsg[sizeof(DOM_PAIR_INIT_SIG) + 32u];
@@ -547,18 +637,22 @@ int tc_pair_respond(tc_pair_session *p,
         EVP_PKEY_decapsulate_init(kctx, NULL) == 1 &&
         EVP_PKEY_decapsulate(kctx, ss_m, &ss_m_len, mlkem_ct, TC_MLKEM_CT_LEN) == 1 &&
         ss_m_len == 32u &&
-        compute_pair_ack_th(th1, resp_nonce, th2) == 0 &&
-        derive_pair_prk_and_chains(th2, ss_x, ss_m, 0, prk, tx, rx) == 0) {
+        compute_pair_ack_th(th1, resp_nonce, use_rk, th2) == 0 &&
+        derive_pair_prk_and_chains(th2, ss_x, ss_m, room_key, 0, prk, tx, rx) == 0) {
         uint8_t smsg[sizeof(DOM_PAIR_RESP_SIG) + 32u];
         memcpy(smsg, DOM_PAIR_RESP_SIG, sizeof(DOM_PAIR_RESP_SIG));
         memcpy(smsg + sizeof(DOM_PAIR_RESP_SIG), th2, 32u);
         uint8_t sig_resp[64];
-        if (crypto_sign_ed25519_detached(sig_resp, NULL, smsg, sizeof(smsg), local->id_sk) == 0) {
+        uint8_t proof_resp[32];
+        int proof_ok = !use_rk || (compute_rk_ack_proof(prk, peer_id, local_peer_id, th2, proof_resp) == 0);
+        if (proof_ok && crypto_sign_ed25519_detached(sig_resp, NULL, smsg, sizeof(smsg), local->id_sk) == 0) {
             tc_pair_session_clear(p);
             memcpy(p->local_peer_id, local_peer_id, TC_PEER_ID_LEN);
             memcpy(p->peer_id, peer_id, TC_PEER_ID_LEN);
             p->peer_bundle = *bundle;
             p->is_initiator = 0;
+            p->use_room_key = use_rk;
+            memcpy(p->pending_th2, th2, 32u);
             memcpy(p->pending_prk, prk, 32u);
             memcpy(p->pending_commit, commit_init, 32u);
             memcpy(p->pending_resp_nonce, resp_nonce, TC_PAIR_NONCE_LEN);
@@ -567,8 +661,13 @@ int tc_pair_respond(tc_pair_session *p,
             p->state = TC_PAIR_ST_WAIT_CONFIRM;
             memcpy(out_ack, resp_nonce, TC_PAIR_NONCE_LEN);
             memcpy(out_ack + TC_PAIR_NONCE_LEN, sig_resp, 64u);
+            if (use_rk) {
+                memcpy(out_ack + TC_PAIR_ACK_LEN, proof_resp, 32u);
+            }
+            *out_ack_len = want_out;
             rc = 0;
         }
+        OPENSSL_cleanse(proof_resp, sizeof(proof_resp));
     }
 
     OPENSSL_cleanse(ss_x, sizeof(ss_x));
@@ -587,13 +686,19 @@ int tc_pair_respond(tc_pair_session *p,
 
 int tc_pair_finish_ack(tc_pair_session *p,
                        const uint8_t *ack_body, size_t ack_len,
-                       uint8_t out_confirm[TC_PAIR_CONFIRM_LEN]) {
-    if (!p || p->state != TC_PAIR_ST_WAIT_ACK || !ack_body || ack_len != TC_PAIR_ACK_LEN || !out_confirm) return -1;
+                       const uint8_t *room_key,
+                       uint8_t *out_confirm, size_t out_confirm_cap, size_t *out_confirm_len) {
+    int use_rk = (room_key != NULL);
+    size_t want_in = use_rk ? TC_PAIR_ACK_RK_LEN : TC_PAIR_ACK_LEN;
+    size_t want_out = use_rk ? TC_PAIR_CONFIRM_RK_LEN : TC_PAIR_CONFIRM_LEN;
+    if (!p || p->state != TC_PAIR_ST_WAIT_ACK || p->use_room_key != use_rk ||
+        !ack_body || ack_len != want_in ||
+        !out_confirm || out_confirm_cap < want_out || !out_confirm_len) return -1;
     const uint8_t *resp_nonce = ack_body;
     const uint8_t *sig_resp   = ack_body + TC_PAIR_NONCE_LEN;
 
     uint8_t th2[32];
-    if (compute_pair_ack_th(p->pending_th1, resp_nonce, th2) != 0) {
+    if (compute_pair_ack_th(p->pending_th1, resp_nonce, use_rk, th2) != 0) {
         tc_pair_session_clear(p);
         return -1;
     }
@@ -606,20 +711,35 @@ int tc_pair_finish_ack(tc_pair_session *p,
         return -1;
     }
 
-    uint8_t prk[32], tx[32], rx[32], sas[8];
-    int ok = derive_pair_prk_and_chains(th2, p->pending_ss_x, p->pending_ss_m, 1, prk, tx, rx) == 0 &&
-             derive_pair_sas(prk, p->pending_init_nonce, resp_nonce, sas) == 0;
+    uint8_t prk[32], tx[32], rx[32], sas[8], want_proof[32], proof_init[32];
+    int ok = derive_pair_prk_and_chains(th2, p->pending_ss_x, p->pending_ss_m, room_key, 1, prk, tx, rx) == 0;
+    if (ok && use_rk) {
+        ok = (compute_rk_ack_proof(prk, p->local_peer_id, p->peer_id, th2, want_proof) == 0) &&
+             (sodium_memcmp(want_proof, ack_body + TC_PAIR_ACK_LEN, 32u) == 0) &&
+             (compute_rk_confirm_proof(prk, p->local_peer_id, p->peer_id, th2, p->pending_init_nonce, proof_init) == 0);
+        OPENSSL_cleanse(want_proof, sizeof(want_proof));
+    }
+    if (ok) {
+        ok = (derive_pair_sas(prk, p->pending_init_nonce, resp_nonce, sas) == 0);
+    }
     OPENSSL_cleanse(prk, sizeof(prk));
     OPENSSL_cleanse(th2, sizeof(th2));
     if (!ok) {
         OPENSSL_cleanse(tx, sizeof(tx));
         OPENSSL_cleanse(rx, sizeof(rx));
         OPENSSL_cleanse(sas, sizeof(sas));
+        OPENSSL_cleanse(proof_init, sizeof(proof_init));
         tc_pair_session_clear(p);
         return -1;
     }
 
     memcpy(out_confirm, p->pending_init_nonce, TC_PAIR_CONFIRM_LEN);
+    if (use_rk) {
+        memcpy(out_confirm + TC_PAIR_CONFIRM_LEN, proof_init, 32u);
+    }
+    OPENSSL_cleanse(proof_init, sizeof(proof_init));
+    *out_confirm_len = want_out;
+
     memcpy(p->tx_chain, tx, 32u);
     memcpy(p->rx_chain, rx, 32u);
     memcpy(p->sas, sas, 8u);
@@ -630,6 +750,7 @@ int tc_pair_finish_ack(tc_pair_session *p,
     p->rx_seq = 1u;
     p->state = TC_PAIR_ST_READY;
     OPENSSL_cleanse(p->pending_th1, sizeof(p->pending_th1));
+    OPENSSL_cleanse(p->pending_th2, sizeof(p->pending_th2));
     OPENSSL_cleanse(p->pending_init_nonce, sizeof(p->pending_init_nonce));
     OPENSSL_cleanse(p->pending_ss_x, sizeof(p->pending_ss_x));
     OPENSSL_cleanse(p->pending_ss_m, sizeof(p->pending_ss_m));
@@ -637,8 +758,12 @@ int tc_pair_finish_ack(tc_pair_session *p,
 }
 
 int tc_pair_finish_confirm(tc_pair_session *p,
-                           const uint8_t *confirm_body, size_t confirm_len) {
-    if (!p || p->state != TC_PAIR_ST_WAIT_CONFIRM || !confirm_body || confirm_len != TC_PAIR_CONFIRM_LEN) return -1;
+                           const uint8_t *confirm_body, size_t confirm_len,
+                           const uint8_t *room_key) {
+    int use_rk = (room_key != NULL);
+    size_t want_in = use_rk ? TC_PAIR_CONFIRM_RK_LEN : TC_PAIR_CONFIRM_LEN;
+    if (!p || p->state != TC_PAIR_ST_WAIT_CONFIRM || p->use_room_key != use_rk ||
+        !confirm_body || confirm_len != want_in) return -1;
     uint8_t commit[32];
     if (compute_sas_commit(confirm_body, commit) != 0 ||
         sodium_memcmp(commit, p->pending_commit, 32u) != 0) {
@@ -647,6 +772,17 @@ int tc_pair_finish_confirm(tc_pair_session *p,
         return -1;
     }
     OPENSSL_cleanse(commit, sizeof(commit));
+    if (use_rk) {
+        uint8_t want_proof[32];
+        int proof_ok = (compute_rk_confirm_proof(p->pending_prk, p->peer_id, p->local_peer_id,
+                                                 p->pending_th2, confirm_body, want_proof) == 0) &&
+                       (sodium_memcmp(want_proof, confirm_body + TC_PAIR_CONFIRM_LEN, 32u) == 0);
+        OPENSSL_cleanse(want_proof, sizeof(want_proof));
+        if (!proof_ok) {
+            tc_pair_session_clear(p);
+            return -1;
+        }
+    }
     uint8_t sas[8];
     if (derive_pair_sas(p->pending_prk, confirm_body, p->pending_resp_nonce, sas) != 0) {
         tc_pair_session_clear(p);
@@ -659,6 +795,7 @@ int tc_pair_finish_confirm(tc_pair_session *p,
     p->tx_seq = 1u;
     p->rx_seq = 1u;
     p->state = TC_PAIR_ST_READY;
+    OPENSSL_cleanse(p->pending_th2, sizeof(p->pending_th2));
     OPENSSL_cleanse(p->pending_prk, sizeof(p->pending_prk));
     OPENSSL_cleanse(p->pending_commit, sizeof(p->pending_commit));
     OPENSSL_cleanse(p->pending_resp_nonce, sizeof(p->pending_resp_nonce));
@@ -679,7 +816,7 @@ int tc_pair_encrypt(tc_pair_session *p,
                     const uint8_t *inner, size_t inner_len,
                     uint64_t *seq_out,
                     uint8_t *ct_out, size_t ct_cap, size_t *ct_len_out) {
-    if (!p || p->state != TC_PAIR_ST_READY || !p->verified) return -1;
+    if (!tc_pair_can_channel(p)) return -1;
     if (p->tx_seq == 0 || p->tx_seq == UINT64_MAX) return -1;
     uint8_t msg_key[32], next_chain[32], aad[37];
     if (ratchet_step(p->tx_chain, msg_key, next_chain) != 0) return -1;
@@ -700,7 +837,7 @@ int tc_pair_decrypt(tc_pair_session *p,
                     uint64_t seq,
                     const uint8_t *ct, size_t ct_len,
                     uint8_t *inner_out, size_t inner_cap, size_t *inner_len_out) {
-    if (!p || p->state != TC_PAIR_ST_READY || !p->verified) return -1;
+    if (!tc_pair_can_channel(p)) return -1;
     if (p->rx_seq == 0 || p->rx_seq == UINT64_MAX || seq == 0 || seq == UINT64_MAX ||
         seq < p->rx_seq || seq - p->rx_seq > TC_MAX_RATCHET_SKIP) return -1;
     uint8_t chain[32], msg_key[32], next_chain[32], aad[37];
