@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -177,7 +178,8 @@ func relayReadCA(path string) (*tls.Config, error) {
 func runRelayCommand(args []string) error {
 	host := args[0] == "host"
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	passwordPath := fs.String("password-file", "", "private 0600 file containing room join password (default: hidden prompt)")
+	passwordPath := fs.String("password-file", "", "optional 0600 file containing room join password (host: enables password; join: used if room requires one)")
+	requirePassword := fs.Bool("require-password", false, "host: require a room join password in addition to the tc4. invite")
 	relayMap := fs.String("relay-map", defaultDERPMapURL, "trusted HTTPS relay map")
 	relayCA := fs.String("relay-ca-file", "", "optional relay/map trusted CA PEM")
 	region := fs.Uint("region", 301, "host relay region from trusted map")
@@ -196,7 +198,7 @@ func runRelayCommand(args []string) error {
 	}
 	if fs.NArg() != 0 || *region < 1 || *region > 65535 ||
 		host && (*invitePath != "" || *nickFlag != "" || *identityPath != "" || *trustedPath != "" || *sessionFile != "") ||
-		!host && (*stateFile != "") {
+		!host && (*stateFile != "" || *requirePassword) {
 		return errors.New("invalid relay command arguments")
 	}
 
@@ -226,8 +228,11 @@ func runRelayCommand(args []string) error {
 	defer zeroBytes(inv.AdmissionSecret[:])
 
 	var clientSessionPath string
+	var clientSessionsDir string
 	var hostStatePath string
+	var hostSessionsDir string
 	var pendingHostState *savedHostState
+	var hostRequirePassword bool
 	defer func() {
 		if pendingHostState != nil {
 			pendingHostState.Clear()
@@ -246,62 +251,97 @@ func runRelayCommand(args []string) error {
 			if *stateFile != "" {
 				hostStatePath = *stateFile
 			} else if isTTY {
-				hostStatePath, _ = defaultSessionPath("host-session")
+				hostSessionsDir, _ = defaultSessionPath("host-sessions")
 			}
 		}
 		resumed := false
+		var hostEntries []*savedHostEntry
 		if hostStatePath != "" {
 			if saved, serr := loadHostStateFile(hostStatePath, now); serr == nil {
-				choice := sessionChoiceUse
-				if isTTY {
-					summary := fmt.Sprintf("Saved host session found: region=%d, expires in %s",
-						saved.Region, formatExpiryRemaining(saved.Expires, now))
-					choice, err = promptSavedSessionChoice(ctx, summary,
-						"Resume saved host session or start new? [Enter = resume, 'n' = new room, 'd' = delete saved]: ")
-					if err != nil {
-						saved.Clear()
-						return err
-					}
+				hostEntries = []*savedHostEntry{{
+					Path:  hostStatePath,
+					State: saved,
+					Pin:   sha256.Sum256(saved.TLSCertDER),
+				}}
+			}
+		} else if hostSessionsDir != "" {
+			legacy, _ := defaultSessionPath("host-session")
+			hostEntries = listHostStates(hostSessionsDir, legacy, now)
+		}
+		if len(hostEntries) > 0 {
+			picked := 0
+			if isTTY {
+				lines := make([]string, len(hostEntries))
+				for i, e := range hostEntries {
+					lines[i] = formatHostSessionLine(e, now)
 				}
-				if choice == sessionChoiceUse {
-					cfg, pin, lerr := loadRelayTLSHost(saved.TLSEd25519Seed, saved.TLSCertDER, now)
-					if lerr != nil {
-						fmt.Fprintf(os.Stderr, "warning: could not resume saved host TLS state (%v); starting new room\n", lerr)
-					} else {
-						inv.Region = saved.Region
-						inv.Expires = saved.Expires
-						inv.AdmissionSecret = saved.AdmissionSecret
-						inv.HostCertPin = pin
-						derpPriv = saved.DERPPriv
-						inner = cfg
-						if !setFlags["relay-map"] && saved.RelayMap != "" {
-							*relayMap = saved.RelayMap
-						}
-						if !setFlags["relay-ca-file"] && saved.RelayCA != "" {
-							*relayCA = saved.RelayCA
-						}
-						if !setFlags["relay-only"] {
-							*relayOnly = saved.RelayOnly
-						}
-						if !setFlags["p2p-lan"] {
-							*p2pLAN = saved.P2PLAN
-						}
-						resumed = true
-						fmt.Fprintf(os.Stderr, "resuming saved host session (region %d, expires in %s)\n",
-							inv.Region, formatExpiryRemaining(inv.Expires, now))
+				picked, err = promptSavedSessionPicker(ctx, true, lines, func(idx int) {
+					deletePrivateFile(hostEntries[idx].Path)
+					hostEntries[idx].Clear()
+					hostEntries = append(hostEntries[:idx], hostEntries[idx+1:]...)
+				})
+				if err != nil {
+					for _, e := range hostEntries {
+						e.Clear()
 					}
-				} else if choice == sessionChoiceDelete {
-					deletePrivateFile(hostStatePath)
+					return err
 				}
-				saved.Clear()
-			} else if *stateFile == "" {
-				// Auto-prune expired/corrupt default host state silently.
-				deletePrivateFile(hostStatePath)
+			}
+			if picked >= 0 && picked < len(hostEntries) {
+				chosen := hostEntries[picked]
+				saved := chosen.State
+				if !saved.RequirePassword && (*requirePassword || *passwordPath != "") {
+					for _, e := range hostEntries {
+						e.Clear()
+					}
+					return errors.New("cannot add a room password to a passwordless saved host session (start a new room instead)")
+				}
+				cfg, pin, lerr := loadRelayTLSHost(saved.TLSEd25519Seed, saved.TLSCertDER, now)
+				if lerr != nil {
+					fmt.Fprintf(os.Stderr, "warning: could not resume saved host TLS state (%v); starting new room\n", lerr)
+				} else {
+					inv.Region = saved.Region
+					inv.Expires = saved.Expires
+					inv.AdmissionSecret = saved.AdmissionSecret
+					inv.HostCertPin = pin
+					if saved.RequirePassword {
+						inv.Flags = relayInviteFlagRequirePassword
+						hostRequirePassword = true
+					}
+					derpPriv = saved.DERPPriv
+					inner = cfg
+					if !setFlags["relay-map"] && saved.RelayMap != "" {
+						*relayMap = saved.RelayMap
+					}
+					if !setFlags["relay-ca-file"] && saved.RelayCA != "" {
+						*relayCA = saved.RelayCA
+					}
+					if !setFlags["relay-only"] {
+						*relayOnly = saved.RelayOnly
+					}
+					if !setFlags["p2p-lan"] {
+						*p2pLAN = saved.P2PLAN
+					}
+					hostStatePath = chosen.Path
+					resumed = true
+					// Update saved_at so resumed room moves to #1 next time.
+					saved.SavedAt = uint64(now.Unix())
+					_ = saveHostStateFile(hostStatePath, saved)
+					fmt.Fprintf(os.Stderr, "resuming saved host session (room %s, region %d, expires in %s)\n",
+						roomTagFromPin(pin), inv.Region, formatExpiryRemaining(inv.Expires, now))
+				}
+			}
+			for _, e := range hostEntries {
+				e.Clear()
 			}
 		}
 		if !resumed {
+			hostRequirePassword = *requirePassword || *passwordPath != ""
 			inv.Region = uint16(*region)
 			inv.Expires = uint64(now.Add(7 * 24 * time.Hour).Unix())
+			if hostRequirePassword {
+				inv.Flags = relayInviteFlagRequirePassword
+			}
 			if _, err = rand.Read(inv.AdmissionSecret[:]); err != nil {
 				return err
 			}
@@ -313,6 +353,9 @@ func runRelayCommand(args []string) error {
 			inner, inv.HostCertPin, tlsSeed, certDER, err = newRelayTLSHostWithState(now)
 			if err != nil {
 				return err
+			}
+			if hostStatePath == "" && hostSessionsDir != "" {
+				hostStatePath = sessionFilePathInDir(hostSessionsDir, inv.HostCertPin)
 			}
 			if hostStatePath != "" {
 				pendingHostState = &savedHostState{
@@ -326,6 +369,8 @@ func runRelayCommand(args []string) error {
 					RelayCA:         *relayCA,
 					RelayOnly:       *relayOnly,
 					P2PLAN:          *p2pLAN,
+					RequirePassword: hostRequirePassword,
+					SavedAt:         uint64(now.Unix()),
 				}
 			} else {
 				zeroBytes(certDER)
@@ -337,67 +382,79 @@ func runRelayCommand(args []string) error {
 			if *sessionFile != "" {
 				clientSessionPath = *sessionFile
 			} else if isTTY {
-				clientSessionPath, _ = defaultSessionPath("client-session")
+				clientSessionsDir, _ = defaultSessionPath("sessions")
 			}
 		}
 		resumedClient := false
-		if clientSessionPath != "" && *invitePath == "" {
-			if saved, sInv, sRK, sHasRK, serr := loadClientSessionFile(clientSessionPath, now); serr == nil {
-				choice := sessionChoiceUse
+		if *invitePath == "" && (clientSessionPath != "" || clientSessionsDir != "") {
+			var cliEntries []*savedClientEntry
+			if clientSessionPath != "" {
+				if saved, sInv, sRK, sHasRK, serr := loadClientSessionFile(clientSessionPath, now); serr == nil {
+					cliEntries = []*savedClientEntry{{
+						Path:       clientSessionPath,
+						Session:    saved,
+						Inv:        sInv,
+						RoomKey:    sRK,
+						HasRoomKey: sHasRK,
+					}}
+				}
+			} else if clientSessionsDir != "" {
+				legacy, _ := defaultSessionPath("client-session")
+				cliEntries = listClientSessions(clientSessionsDir, legacy, now)
+			}
+			if len(cliEntries) > 0 {
+				picked := 0
 				if isTTY {
-					modeStr := "manual /verify"
-					if sHasRK {
-						modeStr = "room-key"
+					lines := make([]string, len(cliEntries))
+					for i, e := range cliEntries {
+						lines[i] = formatClientSessionLine(e, now)
 					}
-					summary := fmt.Sprintf("Saved session found: nick=%s, region=%d, mode=%s, expires in %s",
-						saved.Nick, sInv.Region, modeStr, formatExpiryRemaining(sInv.Expires, now))
-					choice, err = promptSavedSessionChoice(ctx, summary,
-						"Join saved session or start new? [Enter = rejoin saved, 'n' = new session, 'd' = delete saved]: ")
+					picked, err = promptSavedSessionPicker(ctx, false, lines, func(idx int) {
+						deletePrivateFile(cliEntries[idx].Path)
+						cliEntries[idx].Clear()
+						cliEntries = append(cliEntries[:idx], cliEntries[idx+1:]...)
+					})
 					if err != nil {
-						saved.Clear()
-						zeroBytes(sInv.AdmissionSecret[:])
-						zeroBytes(sRK[:])
+						for _, e := range cliEntries {
+							e.Clear()
+						}
 						return err
 					}
 				}
-				if choice == sessionChoiceUse {
-					inv = sInv
-					roomKey = sRK
-					hasRoomKey = sHasRK
-					if len(saved.Invite) >= relayInviteChars {
-						bareInvite = append([]byte(nil), saved.Invite[:relayInviteChars]...)
+				if picked >= 0 && picked < len(cliEntries) {
+					chosen := cliEntries[picked]
+					inv = chosen.Inv
+					roomKey = chosen.RoomKey
+					hasRoomKey = chosen.HasRoomKey
+					if len(chosen.Session.Invite) >= relayInviteChars {
+						bareInvite = append([]byte(nil), chosen.Session.Invite[:relayInviteChars]...)
 					}
 					if !setFlags["nick"] {
-						nick = saved.Nick
+						nick = chosen.Session.Nick
 					}
-					if !setFlags["relay-map"] && saved.RelayMap != "" {
-						*relayMap = saved.RelayMap
+					if !setFlags["relay-map"] && chosen.Session.RelayMap != "" {
+						*relayMap = chosen.Session.RelayMap
 					}
-					if !setFlags["relay-ca-file"] && saved.RelayCA != "" {
-						*relayCA = saved.RelayCA
+					if !setFlags["relay-ca-file"] && chosen.Session.RelayCA != "" {
+						*relayCA = chosen.Session.RelayCA
 					}
-					if !setFlags["identity-file"] && saved.IdentityFile != "" {
-						*identityPath = saved.IdentityFile
+					if !setFlags["identity-file"] && chosen.Session.IdentityFile != "" {
+						*identityPath = chosen.Session.IdentityFile
 					}
-					if !setFlags["trusted-peers"] && saved.TrustedPeers != "" {
-						*trustedPath = saved.TrustedPeers
+					if !setFlags["trusted-peers"] && chosen.Session.TrustedPeers != "" {
+						*trustedPath = chosen.Session.TrustedPeers
 					}
 					if !setFlags["relay-only"] {
-						*relayOnly = saved.RelayOnly
+						*relayOnly = chosen.Session.RelayOnly
 					}
 					if !setFlags["p2p-lan"] {
-						*p2pLAN = saved.P2PLAN
+						*p2pLAN = chosen.Session.P2PLAN
 					}
 					resumedClient = true
-				} else if choice == sessionChoiceDelete {
-					deletePrivateFile(clientSessionPath)
 				}
-				zeroBytes(sInv.AdmissionSecret[:])
-				zeroBytes(sRK[:])
-				saved.Clear()
-			} else if *sessionFile == "" {
-				// Auto-prune expired/corrupt default client session silently.
-				deletePrivateFile(clientSessionPath)
+				for _, e := range cliEntries {
+					e.Clear()
+				}
 			}
 		}
 
@@ -437,11 +494,17 @@ func runRelayCommand(args []string) error {
 		inner = relayTLSJoin(inv.HostCertPin)
 	}
 
-	pw, err := relayReadPassword(ctx, *passwordPath, "Room join password (hidden): ", "room join password", minJoinPasswordBytes)
-	if err != nil {
-		return err
+	var pw []byte
+	needPassword := (host && hostRequirePassword) || (!host && inv.RequirePassword())
+	if needPassword {
+		pw, err = relayReadPassword(ctx, *passwordPath, "Room join password (hidden): ", "room join password", minJoinPasswordBytes)
+		if err != nil {
+			return err
+		}
+		defer zeroBytes(pw)
+	} else if !host && *passwordPath != "" {
+		fmt.Fprintln(os.Stderr, "note: room does not require a password; ignoring --password-file")
 	}
-	defer zeroBytes(pw)
 
 	outer, err = relayReadCA(*relayCA)
 	if err != nil {
@@ -657,7 +720,14 @@ func runRelayCommand(args []string) error {
 	fmt.Fprintf(os.Stderr, "DERP relay region %d connected; hybrid TLS ready\n", inv.Region)
 
 	onAuthed := func() {
-		if clientSessionPath == "" || *noSave || len(bareInvite) != relayInviteChars {
+		if *noSave || len(bareInvite) != relayInviteChars {
+			return
+		}
+		savePath := clientSessionPath
+		if savePath == "" && clientSessionsDir != "" {
+			savePath = sessionFilePathInDir(clientSessionsDir, inv.HostCertPin)
+		}
+		if savePath == "" {
 			return
 		}
 		var saveInv []byte
@@ -675,8 +745,9 @@ func runRelayCommand(args []string) error {
 			TrustedPeers: *trustedPath,
 			RelayOnly:    *relayOnly,
 			P2PLAN:       *p2pLAN,
+			SavedAt:      uint64(time.Now().Unix()),
 		}
-		_ = saveClientSessionFile(clientSessionPath, cs)
+		_ = saveClientSessionFile(savePath, cs)
 		cs.Clear()
 	}
 

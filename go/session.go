@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,9 +22,7 @@ import (
 )
 
 const (
-	sessionChoiceUse    = 0
-	sessionChoiceNew    = 1
-	sessionChoiceDelete = 2
+	maxSavedSessions = 32
 )
 
 // savedClientSession stores non-password client join settings in a 0600 file.
@@ -36,6 +36,7 @@ type savedClientSession struct {
 	TrustedPeers string
 	RelayOnly    bool
 	P2PLAN       bool
+	SavedAt      uint64
 }
 
 func (s *savedClientSession) Clear() {
@@ -59,6 +60,8 @@ type savedHostState struct {
 	RelayCA         string
 	RelayOnly       bool
 	P2PLAN          bool
+	RequirePassword bool
+	SavedAt         uint64
 }
 
 func (h *savedHostState) Clear() {
@@ -70,6 +73,44 @@ func (h *savedHostState) Clear() {
 	zeroBytes(h.TLSEd25519Seed[:])
 	zeroBytes(h.TLSCertDER)
 	h.TLSCertDER = nil
+}
+
+type savedClientEntry struct {
+	Path       string
+	Session    *savedClientSession
+	Inv        relayInvite
+	RoomKey    [relayRoomKeyBytes]byte
+	HasRoomKey bool
+}
+
+func (e *savedClientEntry) Clear() {
+	if e == nil {
+		return
+	}
+	e.Session.Clear()
+	zeroBytes(e.Inv.AdmissionSecret[:])
+	zeroBytes(e.RoomKey[:])
+}
+
+type savedHostEntry struct {
+	Path  string
+	State *savedHostState
+	Pin   [32]byte
+}
+
+func (e *savedHostEntry) Clear() {
+	if e == nil {
+		return
+	}
+	e.State.Clear()
+}
+
+func roomTagFromPin(pin [32]byte) string {
+	return hex.EncodeToString(pin[:4])
+}
+
+func sessionFilePathInDir(dir string, pin [32]byte) string {
+	return filepath.Join(dir, hex.EncodeToString(pin[:8])+".session")
 }
 
 func defaultSessionPath(filename string) (string, error) {
@@ -195,13 +236,19 @@ func saveClientSessionFile(path string, s *savedClientSession) error {
 		!validSingleLine(s.IdentityFile) || !validSingleLine(s.TrustedPeers) {
 		return errors.New("invalid session path value")
 	}
+	savedAt := s.SavedAt
+	if savedAt == 0 {
+		if now := time.Now().Unix(); now > 0 {
+			savedAt = uint64(now)
+		}
+	}
 	var buf bytes.Buffer
 	buf.Grow(512 + len(s.Invite) + len(s.RelayMap) + len(s.RelayCA) + len(s.IdentityFile) + len(s.TrustedPeers))
 	defer func() { zeroBytes(buf.Bytes()) }()
 	fmt.Fprintf(&buf, "v=1\nnick=%s\ninvite=", s.Nick)
 	buf.Write(s.Invite)
-	fmt.Fprintf(&buf, "\nrelay_map=%s\nrelay_ca=%s\nidentity_file=%s\ntrusted_peers=%s\nrelay_only=%d\np2p_lan=%d\n",
-		s.RelayMap, s.RelayCA, s.IdentityFile, s.TrustedPeers, boolToInt(s.RelayOnly), boolToInt(s.P2PLAN))
+	fmt.Fprintf(&buf, "\nrelay_map=%s\nrelay_ca=%s\nidentity_file=%s\ntrusted_peers=%s\nrelay_only=%d\np2p_lan=%d\nsaved_at=%d\n",
+		s.RelayMap, s.RelayCA, s.IdentityFile, s.TrustedPeers, boolToInt(s.RelayOnly), boolToInt(s.P2PLAN), savedAt)
 	return writePrivateFileAtomic(path, buf.Bytes())
 }
 
@@ -246,6 +293,10 @@ func loadClientSessionFile(path string, now time.Time) (*savedClientSession, rel
 			s.RelayOnly = bytes.Equal(vb, []byte("1"))
 		case "p2p_lan":
 			s.P2PLAN = bytes.Equal(vb, []byte("1"))
+		case "saved_at":
+			if n, perr := strconv.ParseUint(string(vb), 10, 64); perr == nil {
+				s.SavedAt = n
+			}
 		}
 	}
 	if !verOK || !validNick([]byte(s.Nick)) || len(s.Invite) == 0 {
@@ -278,6 +329,12 @@ func saveHostStateFile(path string, h *savedHostState) error {
 	defer zeroBytes(certHex)
 	hex.Encode(certHex, h.TLSCertDER)
 
+	savedAt := h.SavedAt
+	if savedAt == 0 {
+		if now := time.Now().Unix(); now > 0 {
+			savedAt = uint64(now)
+		}
+	}
 	var buf bytes.Buffer
 	buf.Grow(512 + len(certHex) + len(h.RelayMap) + len(h.RelayCA))
 	defer func() { zeroBytes(buf.Bytes()) }()
@@ -289,8 +346,8 @@ func saveHostStateFile(path string, h *savedHostState) error {
 	buf.Write(seedHex[:])
 	buf.WriteString("\ntls_cert_der=")
 	buf.Write(certHex)
-	fmt.Fprintf(&buf, "\nrelay_map=%s\nrelay_ca=%s\nrelay_only=%d\np2p_lan=%d\n",
-		h.RelayMap, h.RelayCA, boolToInt(h.RelayOnly), boolToInt(h.P2PLAN))
+	fmt.Fprintf(&buf, "\nrelay_map=%s\nrelay_ca=%s\nrelay_only=%d\np2p_lan=%d\nrequire_pw=%d\nsaved_at=%d\n",
+		h.RelayMap, h.RelayCA, boolToInt(h.RelayOnly), boolToInt(h.P2PLAN), boolToInt(h.RequirePassword), savedAt)
 	return writePrivateFileAtomic(path, buf.Bytes())
 }
 
@@ -362,6 +419,12 @@ func loadHostStateFile(path string, now time.Time) (*savedHostState, error) {
 			h.RelayOnly = bytes.Equal(vb, []byte("1"))
 		case "p2p_lan":
 			h.P2PLAN = bytes.Equal(vb, []byte("1"))
+		case "require_pw":
+			h.RequirePassword = bytes.Equal(vb, []byte("1"))
+		case "saved_at":
+			if n, perr := strconv.ParseUint(string(vb), 10, 64); perr == nil {
+				h.SavedAt = n
+			}
 		}
 	}
 	var zero [32]byte
@@ -385,13 +448,177 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-func promptSavedSessionChoice(ctx context.Context, summary, prompt string) (int, error) {
-	fmt.Fprintln(os.Stderr, summary)
-	for attempt := 1; attempt <= 3; attempt++ {
-		if ctx.Err() != nil {
-			return sessionChoiceNew, ctx.Err()
+func listClientSessions(dir, legacyFile string, now time.Time) []*savedClientEntry {
+	if legacyFile != "" {
+		if _, serr := os.Lstat(legacyFile); serr == nil {
+			if s, inv, rk, _, lerr := loadClientSessionFile(legacyFile, now); lerr == nil {
+				dst := sessionFilePathInDir(dir, inv.HostCertPin)
+				if _, derr := os.Lstat(dst); derr != nil {
+					_ = saveClientSessionFile(dst, s)
+				}
+				s.Clear()
+				zeroBytes(inv.AdmissionSecret[:])
+				zeroBytes(rk[:])
+			}
+			deletePrivateFile(legacyFile)
 		}
-		fmt.Fprint(os.Stderr, prompt)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []*savedClientEntry
+	for _, de := range entries {
+		if len(out) >= maxSavedSessions {
+			break
+		}
+		name := de.Name()
+		if !strings.HasSuffix(name, ".session") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		s, inv, rk, hasRK, lerr := loadClientSessionFile(full, now)
+		if lerr != nil {
+			deletePrivateFile(full)
+			continue
+		}
+		out = append(out, &savedClientEntry{
+			Path:       full,
+			Session:    s,
+			Inv:        inv,
+			RoomKey:    rk,
+			HasRoomKey: hasRK,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Session.SavedAt != out[j].Session.SavedAt {
+			return out[i].Session.SavedAt > out[j].Session.SavedAt
+		}
+		if out[i].Inv.Expires != out[j].Inv.Expires {
+			return out[i].Inv.Expires > out[j].Inv.Expires
+		}
+		return out[i].Path < out[j].Path
+	})
+	return out
+}
+
+func listHostStates(dir, legacyFile string, now time.Time) []*savedHostEntry {
+	if legacyFile != "" {
+		if _, serr := os.Lstat(legacyFile); serr == nil {
+			if h, lerr := loadHostStateFile(legacyFile, now); lerr == nil {
+				pin := sha256.Sum256(h.TLSCertDER)
+				dst := sessionFilePathInDir(dir, pin)
+				if _, derr := os.Lstat(dst); derr != nil {
+					_ = saveHostStateFile(dst, h)
+				}
+				h.Clear()
+			}
+			deletePrivateFile(legacyFile)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []*savedHostEntry
+	for _, de := range entries {
+		if len(out) >= maxSavedSessions {
+			break
+		}
+		name := de.Name()
+		if !strings.HasSuffix(name, ".session") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		h, lerr := loadHostStateFile(full, now)
+		if lerr != nil {
+			deletePrivateFile(full)
+			continue
+		}
+		out = append(out, &savedHostEntry{
+			Path:  full,
+			State: h,
+			Pin:   sha256.Sum256(h.TLSCertDER),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].State.SavedAt != out[j].State.SavedAt {
+			return out[i].State.SavedAt > out[j].State.SavedAt
+		}
+		if out[i].State.Expires != out[j].State.Expires {
+			return out[i].State.Expires > out[j].State.Expires
+		}
+		return out[i].Path < out[j].Path
+	})
+	return out
+}
+
+func formatClientSessionLine(e *savedClientEntry, now time.Time) string {
+	mode := "manual /verify"
+	if e.HasRoomKey {
+		mode = "room-key"
+	}
+	if e.Inv.RequirePassword() {
+		mode += ", password"
+	}
+	return fmt.Sprintf("room %s | nick=%s | region=%d | %s | expires in %s",
+		roomTagFromPin(e.Inv.HostCertPin), e.Session.Nick, e.Inv.Region, mode,
+		formatExpiryRemaining(e.Inv.Expires, now))
+}
+
+func formatHostSessionLine(e *savedHostEntry, now time.Time) string {
+	pwStr := "no password"
+	if e.State.RequirePassword {
+		pwStr = "password"
+	}
+	return fmt.Sprintf("room %s | region=%d | %s | expires in %s",
+		roomTagFromPin(e.Pin), e.State.Region, pwStr,
+		formatExpiryRemaining(e.State.Expires, now))
+}
+
+// promptSavedSessionPicker displays 1..N saved sessions and lets the user pick
+// one (returning index >= 0), start a new session (returning -1), or delete
+// individual/all saved sessions via onDelete.
+func promptSavedSessionPicker(ctx context.Context, isHost bool, lines []string, onDelete func(idx int)) (int, error) {
+	items := append([]string(nil), lines...)
+	printList := func() {
+		if isHost {
+			if len(items) == 1 {
+				fmt.Fprintln(os.Stderr, "Saved host session found:")
+			} else {
+				fmt.Fprintln(os.Stderr, "Saved host sessions:")
+			}
+		} else {
+			if len(items) == 1 {
+				fmt.Fprintln(os.Stderr, "Saved session found:")
+			} else {
+				fmt.Fprintln(os.Stderr, "Saved sessions:")
+			}
+		}
+		for i, ln := range items {
+			fmt.Fprintf(os.Stderr, "  [%d] %s\n", i+1, ln)
+		}
+	}
+	printList()
+
+	invalidAttempts := 0
+	for len(items) > 0 {
+		if ctx.Err() != nil {
+			return -1, ctx.Err()
+		}
+		if len(items) == 1 {
+			if isHost {
+				fmt.Fprint(os.Stderr, "Resume saved host session or start new? [Enter = resume #1, 'n' = new room, 'd' = delete]: ")
+			} else {
+				fmt.Fprint(os.Stderr, "Join saved session or start new? [Enter = rejoin #1, 'n' = new, 'd' = delete]: ")
+			}
+		} else {
+			if isHost {
+				fmt.Fprintf(os.Stderr, "Select host session [1-%d, Enter = 1, 'n' = new room, 'd <num>' = delete, 'da' = delete all]: ", len(items))
+			} else {
+				fmt.Fprintf(os.Stderr, "Select session [1-%d, Enter = 1, 'n' = new, 'd <num>' = delete, 'da' = delete all]: ", len(items))
+			}
+		}
 		var line [64]byte
 		n := 0
 		var b [1]byte
@@ -400,7 +627,7 @@ func promptSavedSessionChoice(ctx context.Context, summary, prompt string) (int,
 			rn, err := os.Stdin.Read(b[:])
 			if err != nil || rn != 1 {
 				if ctx.Err() != nil {
-					return sessionChoiceNew, ctx.Err()
+					return -1, ctx.Err()
 				}
 				if errors.Is(err, io.EOF) {
 					gotEOF = true
@@ -416,21 +643,46 @@ func promptSavedSessionChoice(ctx context.Context, summary, prompt string) (int,
 			}
 		}
 		if gotEOF && n == 0 {
-			return sessionChoiceNew, io.EOF
+			return -1, io.EOF
 		}
 		ans := strings.ToLower(strings.TrimSpace(string(line[:n])))
 		switch ans {
 		case "", "y", "yes", "r", "rejoin", "resume":
-			return sessionChoiceUse, nil
+			return 0, nil
 		case "n", "new":
-			return sessionChoiceNew, nil
-		case "d", "del", "delete":
-			return sessionChoiceDelete, nil
-		default:
-			if attempt < 3 {
-				fmt.Fprintf(os.Stderr, "invalid choice (Enter = resume, 'n' = new, 'd' = delete) - try again (%d left)\n", 3-attempt)
+			return -1, nil
+		case "da", "delete all":
+			for i := len(items) - 1; i >= 0; i-- {
+				onDelete(i)
+			}
+			return -1, nil
+		}
+		if num, perr := strconv.Atoi(ans); perr == nil && num >= 1 && num <= len(items) {
+			return num - 1, nil
+		}
+		if ans == "d" || ans == "del" || ans == "delete" {
+			if len(items) == 1 {
+				onDelete(0)
+				return -1, nil
+			}
+		} else if fields := strings.Fields(ans); len(fields) == 2 &&
+			(fields[0] == "d" || fields[0] == "del" || fields[0] == "delete") {
+			if num, perr := strconv.Atoi(fields[1]); perr == nil && num >= 1 && num <= len(items) {
+				idx := num - 1
+				onDelete(idx)
+				items = append(items[:idx], items[idx+1:]...)
+				if len(items) == 0 {
+					return -1, nil
+				}
+				printList()
+				continue
 			}
 		}
+		invalidAttempts++
+		if invalidAttempts >= 3 {
+			return -1, nil
+		}
+		fmt.Fprintf(os.Stderr, "invalid choice - try again (%d left)\n", 3-invalidAttempts)
 	}
-	return sessionChoiceNew, nil
+	return -1, nil
 }

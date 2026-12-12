@@ -114,4 +114,66 @@ func TestSavedClientSessionAndHostState(t *testing.T) {
 	if _, err := loadHostStateFile(hostPath, time.Unix(int64(hs.Expires)+1, 0)); err == nil {
 		t.Fatal("expired host state accepted")
 	}
+
+	// Multiple saved sessions in a directory: sorted most-recent first, legacy migrated, corrupt pruned.
+	sessDir := filepath.Join(dir, "sessions")
+	legacyPath := filepath.Join(dir, "client-session")
+	makeRoomInvite := func(flags uint8) (relayInvite, []byte) {
+		var ri relayInvite
+		ri.Flags = flags
+		ri.Region = 301
+		ri.Expires = uint64(now.Add(24 * time.Hour).Unix())
+		_, _ = rand.Read(ri.HostKey[:])
+		_, _ = rand.Read(ri.HostCertPin[:])
+		_, _ = rand.Read(ri.AdmissionSecret[:])
+		b, berr := ri.encode(now)
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		var rrk [relayRoomKeyBytes]byte
+		_, _ = rand.Read(rrk[:])
+		return ri, formatRelayInviteWithRoomKey([]byte(b), rrk)
+	}
+	inv1, share1 := makeRoomInvite(0)
+	inv2, share2 := makeRoomInvite(relayInviteFlagRequirePassword)
+	// Put room 1 in legacy path (older SavedAt) and room 2 in sessions/ (newer SavedAt).
+	if err := saveClientSessionFile(legacyPath, &savedClientSession{
+		Nick: "alice", Invite: share1, RelayMap: defaultDERPMapURL, SavedAt: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveClientSessionFile(sessionFilePathInDir(sessDir, inv2.HostCertPin), &savedClientSession{
+		Nick: "bob", Invite: share2, RelayMap: defaultDERPMapURL, SavedAt: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a corrupt .session file that must be auto-pruned.
+	badFile := filepath.Join(sessDir, "deadbeefdeadbeef.session")
+	if err := os.WriteFile(badFile, []byte("corrupt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries := listClientSessions(sessDir, legacyPath, now)
+	defer func() {
+		for _, e := range entries {
+			e.Clear()
+		}
+	}()
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 saved sessions, got %d", len(entries))
+	}
+	if entries[0].Session.Nick != "bob" || !entries[0].Inv.RequirePassword() {
+		t.Fatalf("expected newest session (bob, password) first, got nick=%s pw=%v", entries[0].Session.Nick, entries[0].Inv.RequirePassword())
+	}
+	if entries[1].Session.Nick != "alice" || entries[1].Inv.RequirePassword() {
+		t.Fatalf("expected migrated session (alice, passwordless) second, got nick=%s pw=%v", entries[1].Session.Nick, entries[1].Inv.RequirePassword())
+	}
+	if _, serr := os.Stat(legacyPath); !os.IsNotExist(serr) {
+		t.Fatal("legacy client-session should have been removed after migration")
+	}
+	if _, serr := os.Stat(badFile); !os.IsNotExist(serr) {
+		t.Fatal("corrupt session file should have been auto-pruned")
+	}
+	if entries[0].Inv.HostCertPin != inv2.HostCertPin || entries[1].Inv.HostCertPin != inv1.HostCertPin {
+		t.Fatal("multi-session room pin mismatch")
+	}
 }

@@ -59,8 +59,9 @@ type authFailBucket struct {
 // passwords and routes opaque peer_id / chan_id frames without ever seeing
 // nicknames, channel names, or message plaintext, and writes nothing to disk.
 type relayRoom struct {
-	authKey [32]byte
-	authTag [sha256.Size]byte
+	hasPassword bool
+	authKey     [32]byte
+	authTag     [sha256.Size]byte
 
 	mu         sync.Mutex
 	clients    map[*relayRoomClient]struct{}
@@ -191,14 +192,18 @@ func (cl *relayRoomClient) writeLoop(done chan<- struct{}) {
 }
 
 func newRelayRoom(password []byte) (*relayRoom, error) {
+	r := &relayRoom{
+		hasPassword: len(password) > 0,
+		clients:     make(map[*relayRoomClient]struct{}, relayRoomMaxClients),
+		byPeerID:    make(map[[e2eePeerIDLen]byte]*relayRoomClient, relayRoomMaxClients),
+		derpLabels:  make(map[[32]byte]string, relayRoomMaxClients),
+		authPeers:   make(map[[32]byte]authFailBucket),
+	}
+	if !r.hasPassword {
+		return r, nil
+	}
 	if len(password) < minJoinPasswordBytes || len(password) > relayRoomMaxPass {
 		return nil, errors.New("invalid room password length")
-	}
-	r := &relayRoom{
-		clients:    make(map[*relayRoomClient]struct{}, relayRoomMaxClients),
-		byPeerID:   make(map[[e2eePeerIDLen]byte]*relayRoomClient, relayRoomMaxClients),
-		derpLabels: make(map[[32]byte]string, relayRoomMaxClients),
-		authPeers:  make(map[[32]byte]authFailBucket),
 	}
 	if _, err := cryptorand.Read(r.authKey[:]); err != nil {
 		return nil, fmt.Errorf("initializing room auth key: %w", err)
@@ -210,6 +215,9 @@ func newRelayRoom(password []byte) (*relayRoom, error) {
 }
 
 func (r *relayRoom) verifyPassword(pw []byte) bool {
+	if !r.hasPassword {
+		return len(pw) == 0
+	}
 	mac := hmac.New(sha256.New, r.authKey[:])
 	_, _ = mac.Write(pw)
 	var sum [sha256.Size]byte
@@ -437,7 +445,9 @@ func (r *relayRoom) servePeer(ctx context.Context, c net.Conn, peerPub [32]byte,
 		return
 	}
 	passLen := int(binary.BigEndian.Uint16(payload[0:2]))
-	if passLen < minJoinPasswordBytes || passLen > relayRoomMaxPass || 2+passLen+e2eePrekeyBundleLen != len(payload) {
+	validPassLen := (!r.hasPassword && passLen == 0) ||
+		(r.hasPassword && passLen >= minJoinPasswordBytes && passLen <= relayRoomMaxPass)
+	if !validPassLen || 2+passLen+e2eePrekeyBundleLen != len(payload) {
 		zeroBytes(payload)
 		r.mu.Lock()
 		r.recordAuthFailLocked(peerPub, time.Now())
@@ -705,7 +715,7 @@ func runRelayRoomClientWithP2P(
 	if !validNick([]byte(nick)) {
 		return errors.New("invalid nick")
 	}
-	if len(password) < minJoinPasswordBytes || len(password) > relayRoomMaxPass {
+	if len(password) > 0 && (len(password) < minJoinPasswordBytes || len(password) > relayRoomMaxPass) {
 		return errors.New("invalid password length")
 	}
 

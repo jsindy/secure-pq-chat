@@ -359,6 +359,41 @@ int main(void) {
     assert(chmod(spath, 0644) == 0);
     assert(tc_load_client_session(spath, 1700000000u, &cs_got, &s_inv, s_rk, &s_has_rk) != 0);
     tc_delete_private_file(spath);
+
+    /* Multi-session directory listing, MRU sorting, and require_password flag */
+    {
+        char sdir[TC_SESSION_PATH_MAX];
+        snprintf(sdir, sizeof(sdir), "%s.dir", spath);
+        tc_relay_invite inv1 = {0}, inv2 = {0};
+        inv1.flags = 0; inv1.region = 42; inv1.expires = 1700003600u;
+        inv2.flags = TC_INVITE_FLAG_PASSWORD; inv2.region = 42; inv2.expires = 1700003600u;
+        for (size_t i = 0; i < 32u; i++) {
+            inv1.host_key[i] = (uint8_t)(i + 1u); inv1.host_cert_pin[i] = (uint8_t)(i + 10u); inv1.admission_secret[i] = (uint8_t)(i + 20u);
+            inv2.host_key[i] = (uint8_t)(i + 3u); inv2.host_cert_pin[i] = (uint8_t)(i + 40u); inv2.admission_secret[i] = (uint8_t)(i + 50u);
+        }
+        char w1[TC_RELAY_INVITE_CHARS + 1], w2[TC_RELAY_INVITE_CHARS + 1];
+        assert(tc_invite_encode(&inv1, 1700000000u, w1) == 0);
+        assert(tc_invite_encode(&inv2, 1700000000u, w2) == 0);
+        char p1[TC_SESSION_PATH_MAX], p2[TC_SESSION_PATH_MAX];
+        assert(tc_session_file_path_in_dir(sdir, inv1.host_cert_pin, p1, sizeof(p1)) == 0);
+        assert(tc_session_file_path_in_dir(sdir, inv2.host_cert_pin, p2, sizeof(p2)) == 0);
+        tc_saved_client_session cs1, cs2;
+        memset(&cs1, 0, sizeof(cs1)); memset(&cs2, 0, sizeof(cs2));
+        snprintf(cs1.nick, sizeof(cs1.nick), "alice"); snprintf(cs1.invite, sizeof(cs1.invite), "%s", w1); cs1.saved_at = 1000u;
+        snprintf(cs2.nick, sizeof(cs2.nick), "bob");   snprintf(cs2.invite, sizeof(cs2.invite), "%s", w2); cs2.saved_at = 2000u;
+        assert(tc_save_client_session(p1, &cs1) == 0 && tc_save_client_session(p2, &cs2) == 0);
+
+        tc_saved_client_entry *list = calloc(TC_MAX_SAVED_SESSIONS, sizeof(*list));
+        assert(list != NULL);
+        size_t cnt = tc_list_client_sessions(sdir, NULL, 1700000000u, list, TC_MAX_SAVED_SESSIONS);
+        assert(cnt == 2u);
+        assert(strcmp(list[0].session.nick, "bob") == 0 && (list[0].inv.flags & TC_INVITE_FLAG_PASSWORD) != 0);
+        assert(strcmp(list[1].session.nick, "alice") == 0 && (list[1].inv.flags & TC_INVITE_FLAG_PASSWORD) == 0);
+        for (size_t i = 0; i < cnt; i++) tc_saved_client_entry_clear(&list[i]);
+        free(list);
+        tc_delete_private_file(p1);
+        tc_delete_private_file(p2);
+    }
     return 0;
 }
 ''')

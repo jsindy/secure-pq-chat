@@ -12,18 +12,20 @@ import (
 )
 
 const (
-	relayInvitePrefix        = "tc4."
-	relayInviteVersion       = 4
-	relayInviteBytes         = 108
-	relayInviteChars         = len(relayInvitePrefix) + 144
-	relayRoomKeyBytes        = 32
-	relayRoomKeyChars        = 43
-	relayInviteWithKeyChars  = relayInviteChars + 1 + relayRoomKeyChars
-	relayInviteInputMaxChars = 256
-	relayInviteMaxFuture     = uint64(7*24*60*60 + 300)
+	relayInvitePrefix              = "tc4."
+	relayInviteVersion             = 4
+	relayInviteFlagRequirePassword = uint8(1 << 0)
+	relayInviteBytes               = 108
+	relayInviteChars               = len(relayInvitePrefix) + 144
+	relayRoomKeyBytes              = 32
+	relayRoomKeyChars              = 43
+	relayInviteWithKeyChars        = relayInviteChars + 1 + relayRoomKeyChars
+	relayInviteInputMaxChars       = 256
+	relayInviteMaxFuture           = uint64(7*24*60*60 + 300)
 )
 
 type relayInvite struct {
+	Flags           uint8
 	Region          uint16
 	Expires         uint64
 	HostKey         [32]byte
@@ -31,9 +33,13 @@ type relayInvite struct {
 	AdmissionSecret [32]byte
 }
 
+func (i relayInvite) RequirePassword() bool {
+	return (i.Flags & relayInviteFlagRequirePassword) != 0
+}
+
 func (i relayInvite) valid(now time.Time) bool {
 	n := now.Unix()
-	return n > 0 && i.Region != 0 &&
+	return n > 0 && (i.Flags&^relayInviteFlagRequirePassword) == 0 && i.Region != 0 &&
 		i.Expires > uint64(n) && i.Expires-uint64(n) <= relayInviteMaxFuture &&
 		i.HostKey != [32]byte{} && i.HostCertPin != [32]byte{} &&
 		i.AdmissionSecret != [32]byte{}
@@ -46,6 +52,7 @@ func (i relayInvite) encode(now time.Time) (string, error) {
 	var b [relayInviteBytes]byte
 	defer zeroBytes(b[:])
 	b[0] = relayInviteVersion
+	b[1] = i.Flags
 	binary.BigEndian.PutUint16(b[2:4], i.Region)
 	binary.BigEndian.PutUint64(b[4:12], i.Expires)
 	copy(b[12:44], i.HostKey[:])
@@ -63,9 +70,10 @@ func parseRelayInvite(s string, now time.Time) (relayInvite, error) {
 	var b [relayInviteBytes]byte
 	defer zeroBytes(b[:])
 	n, e := base64.RawURLEncoding.Strict().Decode(b[:], []byte(s[len(relayInvitePrefix):]))
-	if e != nil || n != len(b) || b[0] != relayInviteVersion || b[1] != 0 {
+	if e != nil || n != len(b) || b[0] != relayInviteVersion || (b[1]&^relayInviteFlagRequirePassword) != 0 {
 		return i, bad
 	}
+	i.Flags = b[1]
 	i.Region = binary.BigEndian.Uint16(b[2:4])
 	i.Expires = binary.BigEndian.Uint64(b[4:12])
 	copy(i.HostKey[:], b[12:44])

@@ -565,6 +565,86 @@ with tempfile.TemporaryDirectory(prefix="tc4-interop.") as td:
                     p.kill()
                     p.wait(timeout=5)
 
+        # 7. Default passwordless room (zero --password-file on host or client) + cross-impl host resume & saved-session rejoin
+        nopw_state = d / "nopw_host.state"
+        nopw_sess = d / "nopw_cli.session"
+        host_nopw = subprocess.Popen(
+            [host_bin, "host", "--state-file", str(nopw_state), *common],
+            cwd=host_cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        host_nopw_resumed = None
+        np_a = np_b = np_rejoin = None
+        try:
+            inv_np = ready_line(host_nopw)
+            assert inv_np.startswith(b"tc4.") and len(inv_np) == 148, inv_np
+            rk_np_tok = d / "invite_nopw"
+            rk_np_tok.write_bytes(inv_np + b"#" + rk_b64 + b"\n")
+
+            np_a = subprocess.Popen(
+                [join_bin, "join", "--nick", "npa", "--invite-file", str(rk_np_tok),
+                 "--session-file", str(nopw_sess), *common],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            np_b = subprocess.Popen(
+                [host_bin, "join", "--nick", "npb", "--invite-file", str(rk_np_tok), *common],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            bufs7 = {}
+            wait_for_conditions(
+                [np_a, np_b],
+                [(np_a, lambda b: b"is npb [ROOM MEMBER]" in b),
+                 (np_b, lambda b: b"is npa [ROOM MEMBER]" in b)],
+                bufs7, timeout=15
+            )
+            time.sleep(0.3)
+            np_a.stdin.write(b"PASSWORDLESS_ROOM_OK\n")
+            np_a.stdin.flush()
+            wait_for_conditions(
+                [np_a, np_b],
+                [(np_b, lambda b: b"[#general] npa: PASSWORDLESS_ROOM_OK" in b)],
+                bufs7, timeout=15
+            )
+
+            # Restart passwordless host with opposite binary (zero password flags!) and rejoin saved session without password.
+            host_nopw.terminate()
+            host_nopw.wait(timeout=10)
+            host_nopw = None
+            wait_for_conditions(
+                [np_a, np_b],
+                [(np_a, lambda b: b"disconnected from host" in b),
+                 (np_b, lambda b: b"disconnected from host" in b)],
+                bufs7, timeout=15
+            )
+            host_nopw_resumed = subprocess.Popen(
+                [join_bin, "host", "--state-file", str(nopw_state), *common],
+                cwd=host_cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            assert ready_line(host_nopw_resumed) == inv_np
+            wait_for_conditions(
+                [np_a, np_b],
+                [(np_a, lambda b: b"reconnected as npa" in b),
+                 (np_b, lambda b: b"reconnected as npb" in b)],
+                bufs7, timeout=20
+            )
+            np_rejoin = subprocess.Popen(
+                [host_bin, "join", "--session-file", str(nopw_sess)],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            wait_for_conditions(
+                [np_a, np_b, np_rejoin],
+                [(np_rejoin, lambda b: b"is npb [ROOM MEMBER]" in b)],
+                bufs7, timeout=15
+            )
+            for p in (np_a, np_b, np_rejoin):
+                p.stdin.close()
+            for p in (np_a, np_b, np_rejoin):
+                p.wait(timeout=10)
+        finally:
+            for p in (np_a, np_b, np_rejoin, host_nopw, host_nopw_resumed):
+                if p and p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+
         # Terminate host and inspect host stderr to verify blind-host & zero-IP-logging invariants.
         host.terminate()
         _, host_err = host.communicate(timeout=10)

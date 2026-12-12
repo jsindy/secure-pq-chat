@@ -41,6 +41,16 @@ int main(void) {
     /* Truncated / empty fragment must fail closed */
     zero_share[TC_RELAY_INVITE_CHARS + 1] = '\0';
     if(tc_invite_parse_with_room_key(zero_share, 1700000000, &got, got_rk, &has_rk) == 0) return 12;
+
+    /* Optional room-password flag bit (0x01) round-trips; unknown flag bit (0x02) fails closed */
+    tc_relay_invite pwi = {0};
+    pwi.flags = TC_INVITE_FLAG_PASSWORD;
+    pwi.region = 42; pwi.expires = 1700003600;
+    for(size_t n=0;n<32;n++){pwi.host_key[n]=(uint8_t)(n+1);pwi.host_cert_pin[n]=(uint8_t)(n+33);pwi.admission_secret[n]=(uint8_t)(n+65);}
+    if(tc_invite_encode(&pwi, 1700000000, out) != 0) return 13;
+    if(tc_invite_parse(out, 1700000000, &got) != 0 || got.flags != TC_INVITE_FLAG_PASSWORD || got.region != 42) return 14;
+    pwi.flags = 0x02u;
+    if(tc_invite_encode(&pwi, 1700000000, out) == 0) return 15;
     return 0;
 }
 

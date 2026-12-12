@@ -5,14 +5,17 @@
 #include "session.h"
 #include "relay_map.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/crypto.h>
+#include <openssl/sha.h>
 #include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int valid_single_line(const char *s) {
@@ -61,6 +64,24 @@ static void hex_encode(const uint8_t *in, size_t len, char *out) {
         out[i * 2u + 1] = hd[in[i] & 0x0fu];
     }
     out[len * 2u] = '\0';
+}
+
+void tc_room_tag_from_pin(const uint8_t pin[32], char out[9]) {
+    hex_encode(pin, 4u, out);
+}
+
+int tc_session_file_path_in_dir(const char *dir, const uint8_t pin[32], char *out, size_t out_cap) {
+    if (!dir || !*dir || !pin || !out) return -1;
+    size_t dlen = strlen(dir);
+    /* dir + "/" + 16 hex + ".session" + NUL */
+    if (dlen + 1u + 16u + 8u + 1u > out_cap) return -1;
+    char phex[17];
+    hex_encode(pin, 8u, phex);
+    memcpy(out, dir, dlen);
+    out[dlen] = '/';
+    memcpy(out + dlen + 1u, phex, 16u);
+    memcpy(out + dlen + 17u, ".session", 9u);
+    return 0;
 }
 
 int tc_default_session_path(const char *filename, char *out, size_t out_cap) {
@@ -204,17 +225,43 @@ void tc_saved_host_state_clear(tc_saved_host_state *h) {
     if (h) OPENSSL_cleanse(h, sizeof(*h));
 }
 
+void tc_saved_client_entry_clear(tc_saved_client_entry *e) {
+    if (e) OPENSSL_cleanse(e, sizeof(*e));
+}
+
+void tc_saved_host_entry_clear(tc_saved_host_entry *e) {
+    if (e) OPENSSL_cleanse(e, sizeof(*e));
+}
+
+static int parse_u64_strict(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || len >= 32u || s[0] < '0' || s[0] > '9') return -1;
+    char tmp[32];
+    memcpy(tmp, s, len);
+    tmp[len] = '\0';
+    char *ep = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(tmp, &ep, 10);
+    if (errno != 0 || !ep || ep == tmp || *ep != '\0') return -1;
+    *out = (uint64_t)v;
+    return 0;
+}
+
 int tc_save_client_session(const char *path, const tc_saved_client_session *s) {
     if (!path || !*path || !s || !valid_nick_str(s->nick) || !s->invite[0]) return -1;
     if (!valid_single_line(s->invite) || !valid_single_line(s->relay_map) || !valid_single_line(s->relay_ca) ||
         !valid_single_line(s->identity_file) || !valid_single_line(s->trusted_peers)) return -1;
 
+    uint64_t saved_at = s->saved_at;
+    if (saved_at == 0) {
+        time_t now = time(NULL);
+        if (now > 0) saved_at = (uint64_t)now;
+    }
     char buf[4096];
     int n = snprintf(buf, sizeof(buf),
-                     "v=1\nnick=%s\ninvite=%s\nrelay_map=%s\nrelay_ca=%s\nidentity_file=%s\ntrusted_peers=%s\nrelay_only=%d\np2p_lan=%d\n",
+                     "v=1\nnick=%s\ninvite=%s\nrelay_map=%s\nrelay_ca=%s\nidentity_file=%s\ntrusted_peers=%s\nrelay_only=%d\np2p_lan=%d\nsaved_at=%llu\n",
                      s->nick, s->invite, s->relay_map, s->relay_ca,
                      s->identity_file, s->trusted_peers,
-                     s->relay_only ? 1 : 0, s->p2p_lan ? 1 : 0);
+                     s->relay_only ? 1 : 0, s->p2p_lan ? 1 : 0, (unsigned long long)saved_at);
     int rc = -1;
     if (n > 0 && (size_t)n < sizeof(buf)) {
         rc = write_private_atomic(path, (const uint8_t *)buf, (size_t)n);
@@ -287,6 +334,9 @@ int tc_load_client_session(const char *path, uint64_t now,
             out->relay_only = (vlen == 1u && val[0] == '1');
         } else if (klen == 7u && memcmp(line, "p2p_lan", 7u) == 0) {
             out->p2p_lan = (vlen == 1u && val[0] == '1');
+        } else if (klen == 8u && memcmp(line, "saved_at", 8u) == 0) {
+            uint64_t ts = 0;
+            if (parse_u64_strict(val, vlen, &ts) == 0) out->saved_at = ts;
         }
     }
     OPENSSL_cleanse(raw, 8192u);
@@ -321,12 +371,18 @@ int tc_save_host_state(const char *path, const tc_saved_host_state *h) {
     hex_encode(h->tls_ed25519_seed, 32u, seed_hex);
     hex_encode(h->tls_cert_der, h->tls_cert_der_len, cert_hex);
 
+    uint64_t saved_at = h->saved_at;
+    if (saved_at == 0) {
+        time_t now = time(NULL);
+        if (now > 0) saved_at = (uint64_t)now;
+    }
     int n = snprintf(buf, 16384u,
-                     "v=1\nregion=%u\nexpires=%llu\nadmission_secret=%s\nderp_priv=%s\ntls_ed25519_seed=%s\ntls_cert_der=%s\nrelay_map=%s\nrelay_ca=%s\nrelay_only=%d\np2p_lan=%d\n",
+                     "v=1\nregion=%u\nexpires=%llu\nadmission_secret=%s\nderp_priv=%s\ntls_ed25519_seed=%s\ntls_cert_der=%s\nrelay_map=%s\nrelay_ca=%s\nrelay_only=%d\np2p_lan=%d\nrequire_pw=%d\nsaved_at=%llu\n",
                      (unsigned)h->region, (unsigned long long)h->expires,
                      adm_hex, derp_hex, seed_hex, cert_hex,
                      h->relay_map, h->relay_ca,
-                     h->relay_only ? 1 : 0, h->p2p_lan ? 1 : 0);
+                     h->relay_only ? 1 : 0, h->p2p_lan ? 1 : 0,
+                     h->require_password ? 1 : 0, (unsigned long long)saved_at);
     int rc = -1;
     if (n > 0 && (size_t)n < 16384u) {
         rc = write_private_atomic(path, (const uint8_t *)buf, (size_t)n);
@@ -437,6 +493,11 @@ int tc_load_host_state(const char *path, uint64_t now, tc_saved_host_state *out)
             out->relay_only = (vlen == 1u && vbuf[0] == '1');
         } else if (klen == 7u && memcmp(line, "p2p_lan", 7u) == 0) {
             out->p2p_lan = (vlen == 1u && vbuf[0] == '1');
+        } else if (klen == 10u && memcmp(line, "require_pw", 10u) == 0) {
+            out->require_password = (vlen == 1u && vbuf[0] == '1');
+        } else if (klen == 8u && memcmp(line, "saved_at", 8u) == 0) {
+            uint64_t ts = 0;
+            if (parse_u64_strict(vbuf, vlen, &ts) == 0) out->saved_at = ts;
         }
         OPENSSL_cleanse(vbuf, vlen);
     }
@@ -453,4 +514,160 @@ int tc_load_host_state(const char *path, uint64_t now, tc_saved_host_state *out)
         return -1;
     }
     return 0;
+}
+
+static int cmp_client_entry(const void *pa, const void *pb) {
+    const tc_saved_client_entry *a = (const tc_saved_client_entry *)pa;
+    const tc_saved_client_entry *b = (const tc_saved_client_entry *)pb;
+    if (a->session.saved_at != b->session.saved_at)
+        return (a->session.saved_at > b->session.saved_at) ? -1 : 1;
+    if (a->inv.expires != b->inv.expires)
+        return (a->inv.expires > b->inv.expires) ? -1 : 1;
+    return strcmp(a->path, b->path);
+}
+
+static int cmp_host_entry(const void *pa, const void *pb) {
+    const tc_saved_host_entry *a = (const tc_saved_host_entry *)pa;
+    const tc_saved_host_entry *b = (const tc_saved_host_entry *)pb;
+    if (a->state.saved_at != b->state.saved_at)
+        return (a->state.saved_at > b->state.saved_at) ? -1 : 1;
+    if (a->state.expires != b->state.expires)
+        return (a->state.expires > b->state.expires) ? -1 : 1;
+    return strcmp(a->path, b->path);
+}
+
+static int has_session_suffix(const char *name) {
+    if (!name || name[0] == '.') return 0;
+    size_t n = strlen(name);
+    return n > 8u && memcmp(name + n - 8u, ".session", 8u) == 0;
+}
+
+static int join_dir_entry(const char *dir, const char *name, char *out, size_t out_cap) {
+    size_t dlen = strlen(dir);
+    size_t nlen = strlen(name);
+    if (dlen + 1u + nlen + 1u > out_cap) return -1;
+    memcpy(out, dir, dlen);
+    out[dlen] = '/';
+    memcpy(out + dlen + 1u, name, nlen + 1u);
+    return 0;
+}
+
+size_t tc_list_client_sessions(const char *dir, const char *legacy_file, uint64_t now,
+                               tc_saved_client_entry *out, size_t max_out) {
+    if (!dir || !*dir || !out || max_out == 0) return 0;
+    if (max_out > TC_MAX_SAVED_SESSIONS) max_out = TC_MAX_SAVED_SESSIONS;
+
+    if (legacy_file && *legacy_file) {
+        struct stat lst;
+        if (lstat(legacy_file, &lst) == 0) {
+            tc_saved_client_entry *leg = calloc(1, sizeof(*leg));
+            if (leg) {
+                if (tc_load_client_session(legacy_file, now, &leg->session, &leg->inv,
+                                           leg->room_key, &leg->has_room_key) == 0) {
+                    char dst[TC_SESSION_PATH_MAX];
+                    if (tc_session_file_path_in_dir(dir, leg->inv.host_cert_pin, dst, sizeof(dst)) == 0) {
+                        struct stat dst_st;
+                        if (lstat(dst, &dst_st) != 0) (void)tc_save_client_session(dst, &leg->session);
+                    }
+                }
+                tc_saved_client_entry_clear(leg);
+                free(leg);
+            }
+            tc_delete_private_file(legacy_file);
+        }
+    }
+
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    size_t count = 0;
+    struct dirent *de;
+    while (count < max_out && (de = readdir(dp)) != NULL) {
+        if (!has_session_suffix(de->d_name)) continue;
+        char full[TC_SESSION_PATH_MAX];
+        if (join_dir_entry(dir, de->d_name, full, sizeof(full)) != 0) continue;
+        tc_saved_client_entry *e = &out[count];
+        memset(e, 0, sizeof(*e));
+        if (tc_load_client_session(full, now, &e->session, &e->inv, e->room_key, &e->has_room_key) != 0) {
+            tc_saved_client_entry_clear(e);
+            tc_delete_private_file(full);
+            continue;
+        }
+        memcpy(e->path, full, sizeof(e->path));
+        count++;
+    }
+    closedir(dp);
+    if (count > 1u) qsort(out, count, sizeof(*out), cmp_client_entry);
+    return count;
+}
+
+size_t tc_list_host_states(const char *dir, const char *legacy_file, uint64_t now,
+                           tc_saved_host_entry *out, size_t max_out) {
+    if (!dir || !*dir || !out || max_out == 0) return 0;
+    if (max_out > TC_MAX_SAVED_SESSIONS) max_out = TC_MAX_SAVED_SESSIONS;
+
+    if (legacy_file && *legacy_file) {
+        struct stat lst;
+        if (lstat(legacy_file, &lst) == 0) {
+            tc_saved_host_state *leg = calloc(1, sizeof(*leg));
+            if (leg) {
+                if (tc_load_host_state(legacy_file, now, leg) == 0) {
+                    uint8_t pin[32];
+                    SHA256(leg->tls_cert_der, leg->tls_cert_der_len, pin);
+                    char dst[TC_SESSION_PATH_MAX];
+                    if (tc_session_file_path_in_dir(dir, pin, dst, sizeof(dst)) == 0) {
+                        struct stat dst_st;
+                        if (lstat(dst, &dst_st) != 0) (void)tc_save_host_state(dst, leg);
+                    }
+                }
+                tc_saved_host_state_clear(leg);
+                free(leg);
+            }
+            tc_delete_private_file(legacy_file);
+        }
+    }
+
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    size_t count = 0;
+    struct dirent *de;
+    while (count < max_out && (de = readdir(dp)) != NULL) {
+        if (!has_session_suffix(de->d_name)) continue;
+        char full[TC_SESSION_PATH_MAX];
+        if (join_dir_entry(dir, de->d_name, full, sizeof(full)) != 0) continue;
+        tc_saved_host_entry *e = &out[count];
+        memset(e, 0, sizeof(*e));
+        if (tc_load_host_state(full, now, &e->state) != 0) {
+            tc_saved_host_entry_clear(e);
+            tc_delete_private_file(full);
+            continue;
+        }
+        SHA256(e->state.tls_cert_der, e->state.tls_cert_der_len, e->pin);
+        memcpy(e->path, full, sizeof(e->path));
+        count++;
+    }
+    closedir(dp);
+    if (count > 1u) qsort(out, count, sizeof(*out), cmp_host_entry);
+    return count;
+}
+
+void tc_format_client_session_line(const tc_saved_client_entry *e, uint64_t now, char *out, size_t out_cap) {
+    if (!e || !out || out_cap == 0) return;
+    char tag[9], exp_str[32];
+    tc_room_tag_from_pin(e->inv.host_cert_pin, tag);
+    tc_format_expiry_remaining(e->inv.expires, now, exp_str, sizeof(exp_str));
+    const char *mode = e->has_room_key
+        ? ((e->inv.flags & TC_INVITE_FLAG_PASSWORD) ? "room-key, password" : "room-key")
+        : ((e->inv.flags & TC_INVITE_FLAG_PASSWORD) ? "manual /verify, password" : "manual /verify");
+    (void)snprintf(out, out_cap, "room %s | nick=%s | region=%u | %s | expires in %s",
+                   tag, e->session.nick, (unsigned)e->inv.region, mode, exp_str);
+}
+
+void tc_format_host_session_line(const tc_saved_host_entry *e, uint64_t now, char *out, size_t out_cap) {
+    if (!e || !out || out_cap == 0) return;
+    char tag[9], exp_str[32];
+    tc_room_tag_from_pin(e->pin, tag);
+    tc_format_expiry_remaining(e->state.expires, now, exp_str, sizeof(exp_str));
+    const char *pw_str = e->state.require_password ? "password" : "no password";
+    (void)snprintf(out, out_cap, "room %s | region=%u | %s | expires in %s",
+                   tag, (unsigned)e->state.region, pw_str, exp_str);
 }

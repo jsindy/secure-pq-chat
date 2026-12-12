@@ -9,7 +9,7 @@ import (
 func usage() {
 	fmt.Fprintf(os.Stderr, "Usage:\n"+
 		"  secure-pq-chat host [flags]              Start headless blind-router host and print a tc4. invite\n"+
-		"  secure-pq-chat join --nick <name> [flags] Join a room with an invite and separate password\n"+
+		"  secure-pq-chat join --nick <name> [flags] Join a room with a tc4. invite (and optional password)\n"+
 		"  secure-pq-chat keygen-id <path>          Generate a 0600 Ed25519 identity file and print its public key\n\n"+
 		"Passwords and invites are never accepted as literal CLI arguments or environment variables.\n"+
 		"Use hidden prompts or 0600 files. Neither host nor client writes chat history to disk.\n")

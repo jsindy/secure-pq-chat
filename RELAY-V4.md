@@ -36,7 +36,7 @@ Because the host is untrusted for confidentiality and nickname privacy, a malici
 - **Channel IDs**:
   - Classic mode: `SHA-256("tc4-chan\x00" || lowercase(name))[0:16]`.
   - Room-key mode: `chan_key = HMAC-SHA256(room_key, "tc4-chan-key\x01")`, `chan_id = HMAC-SHA256(chan_key, "tc4-chan\x00" || lowercase(name))[0:16]` — prevents the blind host from dictionary-guessing `#general`, `#ops`, etc.
-- **No disk history & strict `0600` optional session files**: Clients and hosts never write chat messages, peer nicknames, or room passwords to disk. Optional `0600` session files (`~/.config/secure-pq-chat/client-session`, `--session-file`, `--state-file`; disabled with `--no-save`) store only non-password reconnect/rejoin parameters and are auto-pruned on invite expiry.
+- **No disk history & strict `0600` optional session files**: Clients and hosts never write chat messages, peer nicknames, or room passwords to disk. Optional `0600` multi-session files (`~/.config/secure-pq-chat/sessions/<pin16>.session` and `host-sessions/<pin16>.session`, or single-file `--session-file` / `--state-file`; disabled with `--no-save`) store only non-password reconnect/rejoin parameters and are auto-pruned on invite expiry.
 
 ---
 
@@ -47,7 +47,7 @@ ASCII `tc4.` followed by 144 unpadded base64url characters encoding 108 bytes:
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 1 | Version (`4`) |
-| 1 | 1 | Reserved (`0`) |
+| 1 | 1 | Flags (`0x00` = no room password; bit `0x01` = room password required; all other bits must be `0`) |
 | 2 | 2 | Relay region ID (`uint16` big-endian, nonzero) |
 | 4 | 8 | Expiry Unix timestamp (`uint64` big-endian; must be `> now` and `<= now + 7d + 5m`) |
 | 12 | 32 | DERP host Curve25519 public key (nonzero) |

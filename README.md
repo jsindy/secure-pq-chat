@@ -88,10 +88,11 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 ### `host`
 
 ```text
---password-file <path>   Private (0600) file containing the room join password
+--require-password       Optional: require a room join password in addition to the tc4. invite
+--password-file <path>   Optional 0600 file containing the room join password (enables password)
 --region <id>            Relay region ID from the trusted relay map (default: 301)
---state-file <path>      Optional 0600 file to save/resume host identity & invite (never saves password)
---no-save                Disable loading/saving host state file
+--state-file <path>      Optional 0600 single-file override (default: multi-session ~/.config/secure-pq-chat/host-sessions/)
+--no-save                Disable loading/saving host state files
 --relay-map <url>        Custom HTTPS relay map URL
 --relay-ca-file <path>   Optional CA PEM bundle for a private relay/map
 --relay-only             Disable direct UDP P2P and stay on encrypted DERP relay
@@ -103,9 +104,9 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 ```text
 --nick <name>            Display nickname (required; never derived from OS username)
 --invite-file <path>     Private (0600) file containing tc4.<invite> or tc4.<invite>#<room_key>
---password-file <path>   Private (0600) file containing the room join password
---session-file <path>    Optional 0600 file to save/resume join settings (never saves password)
---no-save                Disable loading/saving client session file
+--password-file <path>   Optional 0600 password file (only used/prompted if the host enabled a password)
+--session-file <path>    Optional 0600 single-file override (default: multi-session ~/.config/secure-pq-chat/sessions/)
+--no-save                Disable loading/saving client session files
 --identity-file <path>   Optional 0600 Ed25519 seed file (default: ephemeral in memory)
 --trusted-peers <path>   Optional 0600 file of preverified Ed25519 public keys (hex)
 --relay-map <url>        Custom HTTPS relay map URL (must match host)

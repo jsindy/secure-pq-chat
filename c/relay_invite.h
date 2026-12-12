@@ -7,7 +7,9 @@
 #define TC_RELAY_INVITE_WITH_KEY_CHARS (TC_RELAY_INVITE_CHARS + 1 + TC_ROOM_KEY_CHARS)
 #define TC_RELAY_INVITE_INPUT_MAX 256
 #define TC_RELAY_INVITE_MAX_FUTURE UINT64_C(605100)
+#define TC_INVITE_FLAG_PASSWORD 0x01u
 typedef struct {
+    uint8_t flags;
     uint16_t region;
     uint64_t expires;
     uint8_t host_key[32], host_cert_pin[32], admission_secret[32];

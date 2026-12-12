@@ -34,6 +34,29 @@ func TestRelayInviteWireVector(t *testing.T) {
 	if _, e := i.encode(now); e == nil {
 		t.Fatal("zero cert pin accepted")
 	}
+
+	// Optional room-password flag bit (0x01) round-trips; unknown flag bits (0x02) fail closed.
+	var pwInv relayInvite
+	pwInv.Flags = relayInviteFlagRequirePassword
+	pwInv.Region = 42
+	pwInv.Expires = 1700003600
+	for n := range pwInv.HostKey {
+		pwInv.HostKey[n] = byte(n + 1)
+		pwInv.HostCertPin[n] = byte(n + 33)
+		pwInv.AdmissionSecret[n] = byte(n + 65)
+	}
+	pwWire, e := pwInv.encode(now)
+	if e != nil {
+		t.Fatalf("password-flag invite encode failed: %v", e)
+	}
+	gotPW, e := parseRelayInvite(pwWire, now)
+	if e != nil || !gotPW.RequirePassword() || gotPW != pwInv {
+		t.Fatalf("password-flag invite decode mismatch: err=%v got=%+v", e, gotPW)
+	}
+	pwInv.Flags = 0x02
+	if _, e := pwInv.encode(now); e == nil {
+		t.Fatal("unknown invite flag bit accepted on encode")
+	}
 }
 
 func TestRelayInviteWithRoomKey(t *testing.T) {

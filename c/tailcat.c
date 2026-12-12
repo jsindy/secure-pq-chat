@@ -19,6 +19,7 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/hmac.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <poll.h>
 #include <signal.h>
@@ -78,6 +79,7 @@ typedef struct {
 } auth_fail_t;
 
 typedef struct {
+    int has_password;
     uint8_t auth_key[32];
     uint8_t auth_tag[32];
     auth_fail_t auth_peers[TC_AUTH_TRACK_MAX];
@@ -117,6 +119,7 @@ static int hmac_tag(const uint8_t key[32], const uint8_t *in, size_t len, uint8_
 }
 
 static int verify_room_pw(const server_t *srv, const uint8_t *pw, size_t len) {
+    if (!srv->has_password) return len == 0;
     uint8_t sum[32];
     if (hmac_tag(srv->auth_key, pw, len, sum) != 0) return 0;
     int ok = (CRYPTO_memcmp(sum, srv->auth_tag, 32u) == 0);
@@ -319,7 +322,9 @@ static int srv_handle_frame(server_t *srv, conn_t *c, uint8_t type, const uint8_
             return 0;
         }
         size_t plen = ((size_t)p[0] << 8) | p[1];
-        if (plen < 16u || plen > TC_SECRET_MAX || 2u + plen + TC_PREKEY_BUNDLE_LEN != len) {
+        int valid_plen = (!srv->has_password && plen == 0) ||
+                         (srv->has_password && plen >= 16u && plen <= TC_SECRET_MAX);
+        if (!valid_plen || 2u + plen + TC_PREKEY_BUNDLE_LEN != len) {
             srv_record_auth_fail(srv, c->peer_pub, now);
             if (queue_frame(c, 'E', (const uint8_t *)"error", 5u)) (void)flush_write(c, now);
             return 0;
@@ -692,7 +697,7 @@ static int client_dial_once(const client_conn_cfg *cfg, SSL_CTX *ctx,
     uint8_t auth[2u + TC_SECRET_MAX + TC_PREKEY_BUNDLE_LEN];
     auth[0] = (uint8_t)(join_len >> 8);
     auth[1] = (uint8_t)(join_len & 0xffu);
-    memcpy(auth + 2u, join_pw, join_len);
+    if (join_len > 0) memcpy(auth + 2u, join_pw, join_len);
     tc_local_identity_encode_bundle(local_id, auth + 2u + join_len);
     (void)queue_frame(c_out, 'A', auth, 2u + join_len + TC_PREKEY_BUNDLE_LEN);
     OPENSSL_cleanse(auth, sizeof(auth));
@@ -720,6 +725,8 @@ static void save_client_session_after_auth(const client_conn_cfg *cfg,
     if (cfg->trusted_peers) (void)snprintf(cs.trusted_peers, sizeof(cs.trusted_peers), "%s", cfg->trusted_peers);
     cs.relay_only = cfg->relay_only;
     cs.p2p_lan = cfg->p2p_lan;
+    time_t now = time(NULL);
+    if (now > 0) cs.saved_at = (uint64_t)now;
     (void)tc_save_client_session(cfg->session_save_path, &cs);
     tc_saved_client_session_clear(&cs);
 }
@@ -1049,6 +1056,7 @@ typedef struct {
     int relay_only;
     int p2p_lan;
     int no_save;
+    int require_password;
     int set_map, set_ca, set_nick, set_identity, set_trusted, set_relay_only, set_p2p_lan;
 } cli_opts;
 
@@ -1200,31 +1208,131 @@ static int prompt_room_key(uint8_t room_key_out[TC_ROOM_KEY_BYTES], int *has_rk_
     return -1;
 }
 
-static int prompt_saved_session_choice(const char *summary, const char *prompt) {
-    fprintf(stderr, "%s\n", summary);
+typedef void (*tc_delete_entry_fn)(void *ctx, size_t idx);
+
+static void print_session_picker_list(int is_host, char lines[][192], size_t count) {
+    if (is_host) fprintf(stderr, "%s\n", count == 1u ? "Saved host session found:" : "Saved host sessions:");
+    else fprintf(stderr, "%s\n", count == 1u ? "Saved session found:" : "Saved sessions:");
+    for (size_t i = 0; i < count; i++) {
+        fprintf(stderr, "  [%zu] %s\n", i + 1u, lines[i]);
+    }
+}
+
+/* Returns picked index >= 0, -1 for new session, -2 for abort (Ctrl-C / EOF). */
+static int prompt_saved_session_picker(int is_host, char lines[][192], size_t count,
+                                       tc_delete_entry_fn on_delete, void *del_ctx) {
+    if (count == 0) return -1;
+    print_session_picker_list(is_host, lines, count);
     char line[64];
-    for (int attempt = 1; attempt <= 3 && !g_stop; attempt++) {
-        fprintf(stderr, "%s", prompt);
+    int invalid_attempts = 0;
+    while (count > 0 && !g_stop) {
+        if (count == 1u) {
+            fprintf(stderr, "%s", is_host
+                ? "Resume saved host session or start new? [Enter = resume #1, 'n' = new room, 'd' = delete]: "
+                : "Join saved session or start new? [Enter = rejoin #1, 'n' = new, 'd' = delete]: ");
+        } else {
+            fprintf(stderr, is_host
+                ? "Select host session [1-%zu, Enter = 1, 'n' = new room, 'd <num>' = delete, 'da' = delete all]: "
+                : "Select session [1-%zu, Enter = 1, 'n' = new, 'd <num>' = delete, 'da' = delete all]: ", count);
+        }
         fflush(stderr);
-        if (!fgets(line, sizeof(line), stdin)) return -1;
+        if (!fgets(line, sizeof(line), stdin)) return -2;
         size_t len = strlen(line);
         while (len > 0 && is_ascii_space((uint8_t)line[len - 1u])) line[--len] = '\0';
         size_t start = 0;
         while (start < len && is_ascii_space((uint8_t)line[start])) start++;
         const char *s = line + start;
         size_t n = len - start;
+
         if (n == 0 || strcasecmp(s, "y") == 0 || strcasecmp(s, "yes") == 0 ||
-            strcasecmp(s, "r") == 0 || strcasecmp(s, "rejoin") == 0 || strcasecmp(s, "resume") == 0)
-            return TC_SESSION_USE;
-        if (strcasecmp(s, "n") == 0 || strcasecmp(s, "new") == 0)
-            return TC_SESSION_NEW;
-        if (strcasecmp(s, "d") == 0 || strcasecmp(s, "del") == 0 || strcasecmp(s, "delete") == 0)
-            return TC_SESSION_DELETE;
-        if (attempt < 3) {
-            fprintf(stderr, "invalid choice (Enter = resume, 'n' = new, 'd' = delete) - try again (%d left)\n", 3 - attempt);
+            strcasecmp(s, "r") == 0 || strcasecmp(s, "rejoin") == 0 || strcasecmp(s, "resume") == 0) {
+            return 0;
         }
+        if (strcasecmp(s, "n") == 0 || strcasecmp(s, "new") == 0) return -1;
+        if (strcasecmp(s, "da") == 0 || strcasecmp(s, "delete all") == 0) {
+            while (count > 0) {
+                count--;
+                if (on_delete) on_delete(del_ctx, count);
+            }
+            return -1;
+        }
+        if (s[0] >= '0' && s[0] <= '9') {
+            char *ep = NULL;
+            errno = 0;
+            unsigned long v = strtoul(s, &ep, 10);
+            if (errno == 0 && ep && *ep == '\0' && v >= 1ul && v <= (unsigned long)count) {
+                return (int)(v - 1ul);
+            }
+        }
+        if (strcasecmp(s, "d") == 0 || strcasecmp(s, "del") == 0 || strcasecmp(s, "delete") == 0) {
+            if (count == 1u) {
+                if (on_delete) on_delete(del_ctx, 0u);
+                return -1;
+            }
+        } else {
+            const char *arg = NULL;
+            if ((strncasecmp(s, "d ", 2u) == 0)) arg = s + 2;
+            else if (strncasecmp(s, "del ", 4u) == 0) arg = s + 4;
+            else if (strncasecmp(s, "delete ", 7u) == 0) arg = s + 7;
+            if (arg) {
+                while (*arg && is_ascii_space((uint8_t)*arg)) arg++;
+                if (arg[0] >= '0' && arg[0] <= '9') {
+                    char *ep = NULL;
+                    errno = 0;
+                    unsigned long v = strtoul(arg, &ep, 10);
+                    if (errno == 0 && ep && *ep == '\0' && v >= 1ul && v <= (unsigned long)count) {
+                        size_t idx = (size_t)(v - 1ul);
+                        if (on_delete) on_delete(del_ctx, idx);
+                        if (idx + 1u < count) {
+                            memmove(lines[idx], lines[idx + 1u], (count - idx - 1u) * sizeof(lines[0]));
+                        }
+                        count--;
+                        if (count == 0) return -1;
+                        print_session_picker_list(is_host, lines, count);
+                        continue;
+                    }
+                }
+            }
+        }
+        invalid_attempts++;
+        if (invalid_attempts >= 3) return -1;
+        fprintf(stderr, "invalid choice - try again (%d left)\n", 3 - invalid_attempts);
     }
-    return g_stop ? -1 : TC_SESSION_NEW;
+    return g_stop ? -2 : -1;
+}
+
+typedef struct {
+    tc_saved_host_entry *entries;
+    size_t *count;
+} host_del_ctx_t;
+
+static void delete_host_entry_cb(void *ctx, size_t idx) {
+    host_del_ctx_t *dc = (host_del_ctx_t *)ctx;
+    if (idx >= *dc->count) return;
+    tc_delete_private_file(dc->entries[idx].path);
+    tc_saved_host_entry_clear(&dc->entries[idx]);
+    if (idx + 1u < *dc->count) {
+        memmove(&dc->entries[idx], &dc->entries[idx + 1u], (*dc->count - idx - 1u) * sizeof(dc->entries[0]));
+    }
+    (*dc->count)--;
+    tc_saved_host_entry_clear(&dc->entries[*dc->count]);
+}
+
+typedef struct {
+    tc_saved_client_entry *entries;
+    size_t *count;
+} client_del_ctx_t;
+
+static void delete_client_entry_cb(void *ctx, size_t idx) {
+    client_del_ctx_t *dc = (client_del_ctx_t *)ctx;
+    if (idx >= *dc->count) return;
+    tc_delete_private_file(dc->entries[idx].path);
+    tc_saved_client_entry_clear(&dc->entries[idx]);
+    if (idx + 1u < *dc->count) {
+        memmove(&dc->entries[idx], &dc->entries[idx + 1u], (*dc->count - idx - 1u) * sizeof(dc->entries[0]));
+    }
+    (*dc->count)--;
+    tc_saved_client_entry_clear(&dc->entries[*dc->count]);
 }
 
 static int cli_opts_parse(cli_opts *o, int argc, char **argv, int host) {
@@ -1236,6 +1344,7 @@ static int cli_opts_parse(cli_opts *o, int argc, char **argv, int host) {
         if (strcmp(a, "--relay-only") == 0) { o->relay_only = 1; o->set_relay_only = 1; continue; }
         if (strcmp(a, "--p2p-lan") == 0) { o->p2p_lan = 1; o->set_p2p_lan = 1; continue; }
         if (strcmp(a, "--no-save") == 0) { o->no_save = 1; continue; }
+        if (host && strcmp(a, "--require-password") == 0) { o->require_password = 1; continue; }
         if (i + 1 >= argc) return -1;
         const char *v = argv[++i];
         if (strcmp(a, "--relay-map") == 0) { o->map = v; o->set_map = 1; }
@@ -1299,7 +1408,10 @@ static int run_relay_cli(int argc, char **argv, int host) {
     char id_buf[TC_SESSION_PATH_MAX] = {0};
     char tp_buf[TC_SESSION_PATH_MAX] = {0};
     char session_path[TC_SESSION_PATH_MAX] = {0};
+    char sessions_dir[TC_SESSION_PATH_MAX] = {0};
     char state_path[TC_SESSION_PATH_MAX] = {0};
+    char host_sessions_dir[TC_SESSION_PATH_MAX] = {0};
+    int host_require_password = 0;
 
     (void)snprintf(map_buf, sizeof(map_buf), "%s", o.map);
     if (o.ca) (void)snprintf(ca_buf, sizeof(ca_buf), "%s", o.ca);
@@ -1333,28 +1445,53 @@ static int run_relay_cli(int argc, char **argv, int host) {
     if (host) {
         if (!o.no_save) {
             if (o.state_file) (void)snprintf(state_path, sizeof(state_path), "%s", o.state_file);
-            else if (is_tty) (void)tc_default_session_path("host-session", state_path, sizeof(state_path));
+            else if (is_tty) (void)tc_default_session_path("host-sessions", host_sessions_dir, sizeof(host_sessions_dir));
         }
         int resumed = 0;
-        if (state_path[0]) {
-            tc_saved_host_state *saved = calloc(1, sizeof(*saved));
-            if (saved && tc_load_host_state(state_path, (uint64_t)now, saved) == 0) {
-                int choice = TC_SESSION_USE;
-                if (is_tty) {
-                    char exp_str[32], summary[160];
-                    tc_format_expiry_remaining(saved->expires, (uint64_t)now, exp_str, sizeof(exp_str));
-                    (void)snprintf(summary, sizeof(summary), "Saved host session found: region=%u, expires in %s",
-                                   (unsigned)saved->region, exp_str);
-                    choice = prompt_saved_session_choice(
-                        summary, "Resume saved host session or start new? [Enter = resume, 'n' = new room, 'd' = delete saved]: ");
+        if (state_path[0] || host_sessions_dir[0]) {
+            tc_saved_host_entry *entries = calloc(TC_MAX_SAVED_SESSIONS, sizeof(*entries));
+            size_t ecount = 0;
+            if (entries) {
+                if (state_path[0]) {
+                    if (tc_load_host_state(state_path, (uint64_t)now, &entries[0].state) == 0) {
+                        SHA256(entries[0].state.tls_cert_der, entries[0].state.tls_cert_der_len, entries[0].pin);
+                        (void)snprintf(entries[0].path, sizeof(entries[0].path), "%s", state_path);
+                        ecount = 1u;
+                    }
+                } else {
+                    char legacy[TC_SESSION_PATH_MAX] = {0};
+                    (void)tc_default_session_path("host-session", legacy, sizeof(legacy));
+                    ecount = tc_list_host_states(host_sessions_dir, legacy[0] ? legacy : NULL, (uint64_t)now,
+                                                 entries, TC_MAX_SAVED_SESSIONS);
                 }
-                if (g_stop || choice < 0) {
-                    tc_saved_host_state_clear(saved);
-                    free(saved);
+            }
+            if (entries && ecount > 0) {
+                int picked = 0;
+                if (is_tty) {
+                    char (*lines)[192] = calloc(ecount, sizeof(*lines));
+                    if (lines) {
+                        for (size_t i = 0; i < ecount; i++)
+                            tc_format_host_session_line(&entries[i], (uint64_t)now, lines[i], sizeof(lines[i]));
+                        host_del_ctx_t dctx = { entries, &ecount };
+                        picked = prompt_saved_session_picker(1, lines, ecount, delete_host_entry_cb, &dctx);
+                        free(lines);
+                    }
+                }
+                if (g_stop || picked == -2) {
+                    for (size_t i = 0; i < TC_MAX_SAVED_SESSIONS; i++) tc_saved_host_entry_clear(&entries[i]);
+                    free(entries);
                     rc = g_stop ? 0 : 1;
                     goto finish;
                 }
-                if (choice == TC_SESSION_USE) {
+                if (picked >= 0 && (size_t)picked < ecount) {
+                    tc_saved_host_entry *chosen = &entries[picked];
+                    tc_saved_host_state *saved = &chosen->state;
+                    if (!saved->require_password && (o.require_password || o.password_file)) {
+                        fprintf(stderr, "cannot add a room password to a passwordless saved host session (start a new room instead)\n");
+                        for (size_t i = 0; i < TC_MAX_SAVED_SESSIONS; i++) tc_saved_host_entry_clear(&entries[i]);
+                        free(entries);
+                        goto finish;
+                    }
                     SSL_CTX *lctx = tc_relay_tls_host_load(saved->tls_ed25519_seed, saved->tls_cert_der,
                                                            saved->tls_cert_der_len, invite.host_cert_pin);
                     if (!lctx) {
@@ -1364,34 +1501,46 @@ static int run_relay_cli(int argc, char **argv, int host) {
                         invite.expires = saved->expires;
                         memcpy(invite.admission_secret, saved->admission_secret, 32u);
                         memcpy(derp_priv, saved->derp_priv, 32u);
+                        if (saved->require_password) {
+                            invite.flags = TC_INVITE_FLAG_PASSWORD;
+                            host_require_password = 1;
+                        }
                         ctx = lctx;
                         if (!o.set_map && saved->relay_map[0]) (void)snprintf(map_buf, sizeof(map_buf), "%s", saved->relay_map);
                         if (!o.set_ca && saved->relay_ca[0]) (void)snprintf(ca_buf, sizeof(ca_buf), "%s", saved->relay_ca);
                         if (!o.set_relay_only) o.relay_only = saved->relay_only;
                         if (!o.set_p2p_lan) o.p2p_lan = saved->p2p_lan;
+                        (void)snprintf(state_path, sizeof(state_path), "%s", chosen->path);
+                        saved->saved_at = (uint64_t)now;
+                        (void)tc_save_host_state(state_path, saved);
                         resumed = 1;
-                        char exp_str[32];
+                        char tag[9], exp_str[32];
+                        tc_room_tag_from_pin(invite.host_cert_pin, tag);
                         tc_format_expiry_remaining(invite.expires, (uint64_t)now, exp_str, sizeof(exp_str));
-                        fprintf(stderr, "resuming saved host session (region %u, expires in %s)\n",
-                                (unsigned)invite.region, exp_str);
+                        fprintf(stderr, "resuming saved host session (room %s, region %u, expires in %s)\n",
+                                tag, (unsigned)invite.region, exp_str);
                     }
-                } else if (choice == TC_SESSION_DELETE) {
-                    tc_delete_private_file(state_path);
                 }
-            } else if (!o.state_file) {
-                tc_delete_private_file(state_path);
             }
-            if (saved) { tc_saved_host_state_clear(saved); free(saved); }
+            if (entries) {
+                for (size_t i = 0; i < TC_MAX_SAVED_SESSIONS; i++) tc_saved_host_entry_clear(&entries[i]);
+                free(entries);
+            }
         }
         if (!resumed) {
+            host_require_password = (o.require_password || o.password_file != NULL) ? 1 : 0;
             invite.region = o.region;
             invite.expires = (uint64_t)now + 7u * 24u * 60u * 60u;
+            invite.flags = host_require_password ? TC_INVITE_FLAG_PASSWORD : 0u;
             randombytes_buf(invite.admission_secret, sizeof(invite.admission_secret));
             randombytes_buf(derp_priv, sizeof(derp_priv));
             tc_saved_host_state *hs = calloc(1, sizeof(*hs));
             if (!hs) goto finish;
             ctx = tc_relay_tls_host_ex(invite.host_cert_pin, hs->tls_ed25519_seed,
                                        hs->tls_cert_der, sizeof(hs->tls_cert_der), &hs->tls_cert_der_len);
+            if (!state_path[0] && host_sessions_dir[0]) {
+                (void)tc_session_file_path_in_dir(host_sessions_dir, invite.host_cert_pin, state_path, sizeof(state_path));
+            }
             if (ctx && state_path[0]) {
                 hs->region = invite.region;
                 hs->expires = invite.expires;
@@ -1401,6 +1550,8 @@ static int run_relay_cli(int argc, char **argv, int host) {
                 (void)snprintf(hs->relay_ca, sizeof(hs->relay_ca), "%s", ca_buf);
                 hs->relay_only = o.relay_only;
                 hs->p2p_lan = o.p2p_lan;
+                hs->require_password = host_require_password;
+                hs->saved_at = (uint64_t)now;
                 pending_host_state = hs;
             } else {
                 tc_saved_host_state_clear(hs);
@@ -1410,57 +1561,65 @@ static int run_relay_cli(int argc, char **argv, int host) {
     } else {
         if (!o.no_save) {
             if (o.session_file) (void)snprintf(session_path, sizeof(session_path), "%s", o.session_file);
-            else if (is_tty) (void)tc_default_session_path("client-session", session_path, sizeof(session_path));
+            else if (is_tty) (void)tc_default_session_path("sessions", sessions_dir, sizeof(sessions_dir));
         }
         int resumed_client = 0;
-        if (session_path[0] && !o.invite_file) {
-            tc_saved_client_session *saved = calloc(1, sizeof(*saved));
-            tc_relay_invite s_inv = {0};
-            uint8_t s_rk[TC_ROOM_KEY_BYTES] = {0};
-            int s_has_rk = 0;
-            if (saved && tc_load_client_session(session_path, (uint64_t)now, saved, &s_inv, s_rk, &s_has_rk) == 0) {
-                int choice = TC_SESSION_USE;
-                if (is_tty) {
-                    char exp_str[32], summary[192];
-                    tc_format_expiry_remaining(s_inv.expires, (uint64_t)now, exp_str, sizeof(exp_str));
-                    (void)snprintf(summary, sizeof(summary),
-                                   "Saved session found: nick=%s, region=%u, mode=%s, expires in %s",
-                                   saved->nick, (unsigned)s_inv.region,
-                                   s_has_rk ? "room-key" : "manual /verify", exp_str);
-                    choice = prompt_saved_session_choice(
-                        summary, "Join saved session or start new? [Enter = rejoin saved, 'n' = new session, 'd' = delete saved]: ");
+        if (!o.invite_file && (session_path[0] || sessions_dir[0])) {
+            tc_saved_client_entry *entries = calloc(TC_MAX_SAVED_SESSIONS, sizeof(*entries));
+            size_t ecount = 0;
+            if (entries) {
+                if (session_path[0]) {
+                    if (tc_load_client_session(session_path, (uint64_t)now, &entries[0].session,
+                                               &entries[0].inv, entries[0].room_key, &entries[0].has_room_key) == 0) {
+                        (void)snprintf(entries[0].path, sizeof(entries[0].path), "%s", session_path);
+                        ecount = 1u;
+                    }
+                } else {
+                    char legacy[TC_SESSION_PATH_MAX] = {0};
+                    (void)tc_default_session_path("client-session", legacy, sizeof(legacy));
+                    ecount = tc_list_client_sessions(sessions_dir, legacy[0] ? legacy : NULL, (uint64_t)now,
+                                                     entries, TC_MAX_SAVED_SESSIONS);
                 }
-                if (g_stop || choice < 0) {
-                    OPENSSL_cleanse(&s_inv, sizeof(s_inv));
-                    OPENSSL_cleanse(s_rk, sizeof(s_rk));
-                    tc_saved_client_session_clear(saved);
-                    free(saved);
+            }
+            if (entries && ecount > 0) {
+                int picked = 0;
+                if (is_tty) {
+                    char (*lines)[192] = calloc(ecount, sizeof(*lines));
+                    if (lines) {
+                        for (size_t i = 0; i < ecount; i++)
+                            tc_format_client_session_line(&entries[i], (uint64_t)now, lines[i], sizeof(lines[i]));
+                        client_del_ctx_t dctx = { entries, &ecount };
+                        picked = prompt_saved_session_picker(0, lines, ecount, delete_client_entry_cb, &dctx);
+                        free(lines);
+                    }
+                }
+                if (g_stop || picked == -2) {
+                    for (size_t i = 0; i < TC_MAX_SAVED_SESSIONS; i++) tc_saved_client_entry_clear(&entries[i]);
+                    free(entries);
                     rc = g_stop ? 0 : 1;
                     goto finish;
                 }
-                if (choice == TC_SESSION_USE) {
-                    invite = s_inv;
-                    memcpy(room_key, s_rk, TC_ROOM_KEY_BYTES);
-                    has_room_key = s_has_rk;
-                    memcpy(bare_invite, saved->invite, TC_RELAY_INVITE_CHARS);
+                if (picked >= 0 && (size_t)picked < ecount) {
+                    tc_saved_client_entry *chosen = &entries[picked];
+                    invite = chosen->inv;
+                    memcpy(room_key, chosen->room_key, TC_ROOM_KEY_BYTES);
+                    has_room_key = chosen->has_room_key;
+                    memcpy(bare_invite, chosen->session.invite, TC_RELAY_INVITE_CHARS);
                     bare_invite[TC_RELAY_INVITE_CHARS] = '\0';
-                    if (!o.set_nick) (void)snprintf(nick_buf, sizeof(nick_buf), "%s", saved->nick);
-                    if (!o.set_map && saved->relay_map[0]) (void)snprintf(map_buf, sizeof(map_buf), "%s", saved->relay_map);
-                    if (!o.set_ca && saved->relay_ca[0]) (void)snprintf(ca_buf, sizeof(ca_buf), "%s", saved->relay_ca);
-                    if (!o.set_identity && saved->identity_file[0]) (void)snprintf(id_buf, sizeof(id_buf), "%s", saved->identity_file);
-                    if (!o.set_trusted && saved->trusted_peers[0]) (void)snprintf(tp_buf, sizeof(tp_buf), "%s", saved->trusted_peers);
-                    if (!o.set_relay_only) o.relay_only = saved->relay_only;
-                    if (!o.set_p2p_lan) o.p2p_lan = saved->p2p_lan;
+                    if (!o.set_nick) (void)snprintf(nick_buf, sizeof(nick_buf), "%s", chosen->session.nick);
+                    if (!o.set_map && chosen->session.relay_map[0]) (void)snprintf(map_buf, sizeof(map_buf), "%s", chosen->session.relay_map);
+                    if (!o.set_ca && chosen->session.relay_ca[0]) (void)snprintf(ca_buf, sizeof(ca_buf), "%s", chosen->session.relay_ca);
+                    if (!o.set_identity && chosen->session.identity_file[0]) (void)snprintf(id_buf, sizeof(id_buf), "%s", chosen->session.identity_file);
+                    if (!o.set_trusted && chosen->session.trusted_peers[0]) (void)snprintf(tp_buf, sizeof(tp_buf), "%s", chosen->session.trusted_peers);
+                    if (!o.set_relay_only) o.relay_only = chosen->session.relay_only;
+                    if (!o.set_p2p_lan) o.p2p_lan = chosen->session.p2p_lan;
                     resumed_client = 1;
-                } else if (choice == TC_SESSION_DELETE) {
-                    tc_delete_private_file(session_path);
                 }
-            } else if (!o.session_file) {
-                tc_delete_private_file(session_path);
             }
-            OPENSSL_cleanse(&s_inv, sizeof(s_inv));
-            OPENSSL_cleanse(s_rk, sizeof(s_rk));
-            if (saved) { tc_saved_client_session_clear(saved); free(saved); }
+            if (entries) {
+                for (size_t i = 0; i < TC_MAX_SAVED_SESSIONS; i++) tc_saved_client_entry_clear(&entries[i]);
+                free(entries);
+            }
         }
 
         if (o.nick) {
@@ -1548,18 +1707,27 @@ static int run_relay_cli(int argc, char **argv, int host) {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) goto finish;
     curl_inited = 1;
 
-    if (!ctx || cli_read_password(o.password_file, "Room join password (hidden): ", join_pw, &join_len) != 0) {
-        fprintf(stderr, "password must be at least 16 characters and supplied in a protected file or terminal\n");
-        goto finish;
+    if (!ctx) goto finish;
+    int need_password = (host && host_require_password) || (!host && (invite.flags & TC_INVITE_FLAG_PASSWORD) != 0);
+    if (need_password) {
+        if (cli_read_password(o.password_file, "Room join password (hidden): ", join_pw, &join_len) != 0) {
+            fprintf(stderr, "password must be at least 16 characters and supplied in a protected file or terminal\n");
+            goto finish;
+        }
+    } else if (!host && o.password_file) {
+        fprintf(stderr, "note: room does not require a password; ignoring --password-file\n");
     }
 
     const char *ca_arg = ca_buf[0] ? ca_buf : NULL;
 
     if (host) {
         for (size_t i = 0; i < TC_MAX_CLIENTS; i++) srv.clients[i].fd = -1;
-        randombytes_buf(srv.auth_key, sizeof(srv.auth_key));
-        if (hmac_tag(srv.auth_key, join_pw, join_len, srv.auth_tag) != 0) goto finish;
-        OPENSSL_cleanse(join_pw, sizeof(join_pw));
+        srv.has_password = host_require_password;
+        if (srv.has_password) {
+            randombytes_buf(srv.auth_key, sizeof(srv.auth_key));
+            if (hmac_tag(srv.auth_key, join_pw, join_len, srv.auth_tag) != 0) goto finish;
+            OPENSSL_cleanse(join_pw, sizeof(join_pw));
+        }
 
         int printed_invite = 0;
         int64_t backoff_ms = 500;
@@ -1622,6 +1790,9 @@ static int run_relay_cli(int argc, char **argv, int host) {
         ccfg.invite = &invite;
         ccfg.relay_only = o.relay_only;
         ccfg.p2p_lan = o.p2p_lan;
+        if (!o.no_save && !session_path[0] && sessions_dir[0]) {
+            (void)tc_session_file_path_in_dir(sessions_dir, invite.host_cert_pin, session_path, sizeof(session_path));
+        }
         ccfg.session_save_path = (!o.no_save && session_path[0]) ? session_path : NULL;
         ccfg.identity_file = id_buf[0] ? id_buf : NULL;
         ccfg.trusted_peers = tp_buf[0] ? tp_buf : NULL;
@@ -1679,7 +1850,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "join") == 0) return run_relay_cli(argc, argv, 0);
 
     fprintf(stderr, "Usage:\n"
-                    "  secure-pq-chat-c host [--password-file path] [--region id] [--state-file path] [--no-save] [--relay-only] [--p2p-lan]\n"
+                    "  secure-pq-chat-c host [--require-password] [--password-file path] [--region id] [--state-file path] [--no-save] [--relay-only] [--p2p-lan]\n"
                     "  secure-pq-chat-c join --nick <name> [--invite-file path] [--password-file path] [--session-file path] [--no-save] [--identity-file path] [--trusted-peers path] [--relay-only] [--p2p-lan]\n"
                     "  secure-pq-chat-c keygen-id <path>\n");
     return 2;
