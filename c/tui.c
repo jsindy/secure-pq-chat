@@ -955,10 +955,52 @@ static void mark_peer_verified(tc_client_ui *ui, tc_room_peer *p, const char *re
     if (!p || p->pair.state != TC_PAIR_ST_READY) return;
     int was_unlocked = tc_pair_can_channel(&p->pair);
     p->pair.id_verified = 1;
-    char sas[20], msg[160];
+    if (p->nick[0]) {
+        char low[TC_NICK_MAX + 1u];
+        size_t nlen = strlen(p->nick);
+        for (size_t i = 0; i < nlen; i++) {
+            char c = p->nick[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            low[i] = c;
+        }
+        low[nlen] = '\0';
+        int updated = 0;
+        for (size_t i = 0; i < TC_MAX_SEEN_NICK; i++) {
+            if (ui->seen_nicks[i].used && strcmp(ui->seen_nicks[i].nick_low, low) == 0) {
+                memcpy(ui->seen_nicks[i].id_pub, p->pair.peer_bundle.id_pub, 32u);
+                updated = 1;
+                break;
+            }
+        }
+        if (!updated) {
+            for (size_t i = 0; i < TC_MAX_SEEN_NICK; i++) {
+                if (!ui->seen_nicks[i].used) {
+                    ui->seen_nicks[i].used = 1;
+                    (void)snprintf(ui->seen_nicks[i].nick_low, sizeof(ui->seen_nicks[i].nick_low), "%s", low);
+                    memcpy(ui->seen_nicks[i].id_pub, p->pair.peer_bundle.id_pub, 32u);
+                    break;
+                }
+            }
+        }
+    }
+    char sas[20], msg[256];
     tc_format_sas(p->pair.sas, sas);
     (void)snprintf(msg, sizeof(msg), "peer %s verified (%s) | SAS %s", p->short_id, reason, sas);
     tc_ui_print_sys_tab(ui, 0, msg);
+    if (p->pending_dm_offer) {
+        p->pending_dm_offer = 0;
+        if (p->dm_state == TC_DM_NONE) {
+            p->dm_state = TC_DM_INCOMING;
+            const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
+            int idx = open_dm_tab(ui, p->id, lbl);
+            (void)snprintf(msg, sizeof(msg), "%s wants a PQ E2EE DM — type /accept %s or /decline %s", lbl, lbl, lbl);
+            if (idx >= 0) tc_ui_print_sys_tab(ui, (size_t)idx, msg);
+            if (idx != 0) tc_ui_print_sys_tab(ui, 0, msg);
+            if (ui->cur_tab > 0 && (int)ui->cur_tab != idx && !ui->tabs[ui->cur_tab].is_dm) {
+                tc_ui_print_sys_tab(ui, ui->cur_tab, msg);
+            }
+        }
+    }
     if (!was_unlocked) {
         send_peer_unlock_frames(ui, p);
     }
@@ -1207,26 +1249,30 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             }
             low[nlen] = '\0';
 
-            int found_seen = 0;
-            for (size_t i = 0; i < TC_MAX_SEEN_NICK; i++) {
-                if (ui->seen_nicks[i].used && strcmp(ui->seen_nicks[i].nick_low, low) == 0) {
-                    found_seen = 1;
-                    if (sodium_memcmp(ui->seen_nicks[i].id_pub, p->pair.peer_bundle.id_pub, 32u) != 0) {
-                        (void)snprintf(msg, sizeof(msg),
-                                       "WARNING: peer %s claims nick %s previously held by a different key",
-                                       p->short_id, nick);
-                        tc_ui_print_sys_tab(ui, 0, msg);
-                    }
-                    break;
-                }
-            }
-            if (!found_seen) {
+            int first = (p->nick[0] == '\0');
+            int changed = first || (strcasecmp(p->nick, nick) != 0);
+            if (changed) {
+                int found_seen = 0;
                 for (size_t i = 0; i < TC_MAX_SEEN_NICK; i++) {
-                    if (!ui->seen_nicks[i].used) {
-                        ui->seen_nicks[i].used = 1;
-                        (void)snprintf(ui->seen_nicks[i].nick_low, sizeof(ui->seen_nicks[i].nick_low), "%s", low);
-                        memcpy(ui->seen_nicks[i].id_pub, p->pair.peer_bundle.id_pub, 32u);
+                    if (ui->seen_nicks[i].used && strcmp(ui->seen_nicks[i].nick_low, low) == 0) {
+                        found_seen = 1;
+                        if (sodium_memcmp(ui->seen_nicks[i].id_pub, p->pair.peer_bundle.id_pub, 32u) != 0) {
+                            (void)snprintf(msg, sizeof(msg),
+                                           "WARNING: peer %s claims nick %s previously held by a different key",
+                                           p->short_id, nick);
+                            tc_ui_print_sys_tab(ui, 0, msg);
+                        }
                         break;
+                    }
+                }
+                if (!found_seen) {
+                    for (size_t i = 0; i < TC_MAX_SEEN_NICK; i++) {
+                        if (!ui->seen_nicks[i].used) {
+                            ui->seen_nicks[i].used = 1;
+                            (void)snprintf(ui->seen_nicks[i].nick_low, sizeof(ui->seen_nicks[i].nick_low), "%s", low);
+                            memcpy(ui->seen_nicks[i].id_pub, p->pair.peer_bundle.id_pub, 32u);
+                            break;
+                        }
                     }
                 }
             }
@@ -1236,7 +1282,6 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
                 if (ui->peers[i].used && &ui->peers[i] != p && tc_pair_can_channel(&ui->peers[i].pair) &&
                     strcasecmp(ui->peers[i].nick, nick) == 0) { collision = 1; break; }
             }
-            int first = (p->nick[0] == '\0');
             p->got_hello = 1;
             (void)snprintf(p->nick, sizeof(p->nick), "%s", nick);
             char suffix[sizeof(p->short_id)] = {0};
@@ -1295,9 +1340,25 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             }
         }
     } else if (kind == TC_INNER_DM_OFFER) {
-        /* STRICT DM GATE: require full identity verification (id_verified), NOT merely [ROOM MEMBER]. */
+        /* STRICT DM GATE: require full identity verification (id_verified), NOT merely [ROOM MEMBER].
+         * If a [ROOM MEMBER] peer requests a DM before we verified them, notify once and remember
+         * the pending offer so /verify immediately promotes it to /accept. */
         if (!tc_pair_can_dm(&p->pair)) {
-            /* drop */
+            if (p->pair.room_verified && !p->pending_dm_offer) {
+                p->pending_dm_offer = 1;
+                const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
+                char sas[20];
+                tc_format_sas(p->pair.sas, sas);
+                (void)snprintf(msg, sizeof(msg),
+                               "%s (%s) wants a PQ E2EE DM — compare SAS %s out-of-band, then run /verify %s <SAS> and /accept %s",
+                               lbl, p->short_id, sas, p->short_id, lbl);
+                tc_ui_print_sys_tab(ui, 0, msg);
+                if (ui->cur_tab > 0 && !ui->tabs[ui->cur_tab].is_dm) {
+                    tc_ui_print_sys_tab(ui, ui->cur_tab, msg);
+                }
+                tui_notify_incoming(ui);
+                if (ui->active) tui_redraw_bars(ui);
+            }
         } else if (p->dm_state == TC_DM_OUTGOING) {
             /* Simultaneous /dm: both verified peers already explicitly consented. */
             p->dm_state = TC_DM_ACTIVE;
@@ -1317,6 +1378,9 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             (void)snprintf(msg, sizeof(msg), "%s wants a PQ E2EE DM — type /accept %s or /decline %s", lbl, lbl, lbl);
             if (idx >= 0) tc_ui_print_sys_tab(ui, (size_t)idx, msg);
             if (idx != 0) tc_ui_print_sys_tab(ui, 0, msg);
+            if (ui->cur_tab > 0 && (int)ui->cur_tab != idx && !ui->tabs[ui->cur_tab].is_dm) {
+                tc_ui_print_sys_tab(ui, ui->cur_tab, msg);
+            }
             tui_notify_incoming(ui);
             if (ui->active) tui_redraw_bars(ui);
         }
@@ -1356,7 +1420,9 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             OPENSSL_cleanse(clean, sizeof(clean));
         }
     } else if (kind == TC_INNER_DM_CLOSE) {
-        if (tc_pair_can_dm(&p->pair)) {
+        if (!tc_pair_can_dm(&p->pair)) {
+            p->pending_dm_offer = 0;
+        } else {
             int had_dm = (p->dm_state != TC_DM_NONE);
             p->dm_state = TC_DM_NONE;
             const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;

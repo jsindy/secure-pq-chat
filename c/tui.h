@@ -63,6 +63,7 @@ typedef struct {
     char nick[TC_NICK_MAX + 1u];
     char display_nick[TC_NICK_MAX + 8u];
     int dm_state;
+    int pending_dm_offer;
     int got_hello;
     int64_t last_sync_resp_ms;
     uint8_t channels[TC_MAX_TABS][TC_CHAN_ID_LEN];

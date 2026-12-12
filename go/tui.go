@@ -22,12 +22,16 @@ const (
 	tuiMaxTabs  = 16
 	tuiTabLines = 128
 	tuiHistMax  = 32
+)
 
+const (
 	dmStateNone = iota
 	dmStateOutgoing
 	dmStateIncoming
 	dmStateActive
+)
 
+const (
 	notifyModeAuto = iota
 	notifyModeAlways
 	notifyModeOff
@@ -87,10 +91,11 @@ type roomPeer struct {
 	id           [e2eePeerIDLen]byte
 	shortID      string
 	pair         pairSession
-	nick         string
-	displayNick  string
-	dmState      int
-	gotHello     bool
+	nick           string
+	displayNick    string
+	dmState        int
+	pendingDMOffer bool
+	gotHello       bool
 	lastSyncResp time.Time
 	channels     map[[e2eeChanIDLen]byte]bool
 	sentKeyID    map[[e2eeChanIDLen]byte]uint32
@@ -571,8 +576,35 @@ func (t *ircTUI) markPeerVerifiedLocked(p *roomPeer, reason string) []outFrame {
 	}
 	wasUnlocked := p.pair.canChannel()
 	p.pair.idVerified = true
+	if p.nick != "" {
+		low := strings.ToLower(p.nick)
+		if _, exists := t.seenNickKeys[low]; exists || len(t.seenNickKeys) < 128 {
+			t.seenNickKeys[low] = p.pair.peerBundle.idPub
+		}
+	}
 	t.appendTabMsgLocked(0, time.Now().Unix(), "*",
 		fmt.Sprintf("peer %s verified (%s) | SAS %s", p.shortID, reason, formatSASCode(p.pair.sas)))
+	if p.pendingDMOffer {
+		p.pendingDMOffer = false
+		if p.dmState == dmStateNone {
+			p.dmState = dmStateIncoming
+			label := p.displayNick
+			if label == "" {
+				label = p.shortID
+			}
+			idx := t.openDMTabLocked(p.id, label)
+			msg := fmt.Sprintf("%s wants a PQ E2EE DM — type /accept %s or /decline %s", label, label, label)
+			if idx >= 0 {
+				t.appendTabMsgLocked(idx, time.Now().Unix(), "*", msg)
+			}
+			if idx != 0 {
+				t.appendTabMsgLocked(0, time.Now().Unix(), "*", msg)
+			}
+			if t.curTab > 0 && t.curTab != idx && !t.tabs[t.curTab].isDM {
+				t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", msg)
+			}
+		}
+	}
 	if wasUnlocked {
 		return nil
 	}
@@ -784,11 +816,15 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 			if nlen > 0 && nlen <= maxNickBytes && 1+nlen == len(data) && validNick(data[1:]) {
 				nick := string(data[1:])
 				low := strings.ToLower(nick)
-				if prevKey, seen := t.seenNickKeys[low]; seen && prevKey != p.pair.peerBundle.idPub {
-					t.appendTabMsgLocked(0, time.Now().Unix(), "*",
-						fmt.Sprintf("WARNING: peer %s claims nick %s previously held by a different key", p.shortID, nick))
-				} else if !seen && len(t.seenNickKeys) < 128 {
-					t.seenNickKeys[low] = p.pair.peerBundle.idPub
+				first := p.nick == ""
+				changed := first || !strings.EqualFold(p.nick, nick)
+				if changed {
+					if prevKey, seen := t.seenNickKeys[low]; seen && prevKey != p.pair.peerBundle.idPub {
+						t.appendTabMsgLocked(0, time.Now().Unix(), "*",
+							fmt.Sprintf("WARNING: peer %s claims nick %s previously held by a different key", p.shortID, nick))
+					} else if !seen && len(t.seenNickKeys) < 128 {
+						t.seenNickKeys[low] = p.pair.peerBundle.idPub
+					}
 				}
 				disp := nick
 				for _, other := range t.peers {
@@ -797,7 +833,6 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 						break
 					}
 				}
-				first := p.nick == ""
 				p.gotHello = true
 				p.nick = nick
 				p.displayNick = disp
@@ -867,7 +902,26 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 
 	case innerDMOffer:
 		// STRICT DM GATE: require full identity verification (idVerified), NOT merely [ROOM MEMBER].
+		// If a [ROOM MEMBER] peer requests a DM before we verified them, notify the user
+		// once and remember the pending offer so /verify immediately promotes it to /accept.
 		if !p.pair.canDM() {
+			if p.pair.roomVerified && !p.pendingDMOffer {
+				p.pendingDMOffer = true
+				label := p.displayNick
+				if label == "" {
+					label = p.shortID
+				}
+				msg := fmt.Sprintf("%s (%s) wants a PQ E2EE DM — compare SAS %s out-of-band, then run /verify %s <SAS> and /accept %s",
+					label, p.shortID, formatSASCode(p.pair.sas), p.shortID, label)
+				t.appendTabMsgLocked(0, time.Now().Unix(), "*", msg)
+				if t.curTab > 0 && !t.tabs[t.curTab].isDM {
+					t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", msg)
+				}
+				t.notifyIncomingLocked()
+				if t.active {
+					t.redrawBarsLocked()
+				}
+			}
 			break
 		}
 		if p.dmState == dmStateOutgoing {
@@ -900,6 +954,9 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 			}
 			if idx != 0 {
 				t.appendTabMsgLocked(0, time.Now().Unix(), "*", msg)
+			}
+			if t.curTab > 0 && t.curTab != idx && !t.tabs[t.curTab].isDM {
+				t.appendTabMsgLocked(t.curTab, time.Now().Unix(), "*", msg)
 			}
 			t.notifyIncomingLocked()
 			if t.active {
@@ -969,6 +1026,7 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 
 	case innerDMClose:
 		if !p.pair.canDM() {
+			p.pendingDMOffer = false
 			break
 		}
 		hadDM := p.dmState != dmStateNone

@@ -337,26 +337,91 @@ func TestTUIRoomMemberTrustDMGateAndInvite(t *testing.T) {
 		t.Fatalf("expected /dm blocked for ROOM MEMBER, got: %s", outA.String())
 	}
 
-	// Upgrade via /verify bob <SAS> -> /dm then succeeds!
+	// Upgrade via /verify bob <SAS> on Alice ONLY -> Alice sends /dm bob ->
+	// Bob (who still sees Alice as [ROOM MEMBER]) MUST be notified once and
+	// remember the pending DM offer until Bob runs /verify!
 	sasStr := formatSASCode(uiA.peers[peerB].pair.sas)
 	outA.Reset()
+	outB.Reset()
 	if err := uiA.SubmitLine([]byte("/verify bob " + sasStr)); err != nil {
-		t.Fatal(err)
-	}
-	if err := uiB.SubmitLine([]byte("/verify alice " + sasStr)); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(outA.String(), "verified (out-of-band SAS)") {
 		t.Fatalf("expected /verify upgrade on alice, got: %s", outA.String())
 	}
-	outA.Reset()
-	outB.Reset()
 	if err := uiA.SubmitLine([]byte("/dm bob")); err != nil {
 		t.Fatal(err)
 	}
 	pump()
-	if !strings.Contains(outB.String(), "wants a PQ E2EE DM") {
-		t.Fatalf("expected DM offer after /verify upgrade, got: %s", outB.String())
+	if !strings.Contains(outB.String(), "wants a PQ E2EE DM") || !strings.Contains(outB.String(), "/verify") {
+		t.Fatalf("expected room-member DM notification with /verify hint on bob, got: %s", outB.String())
+	}
+	if uiB.peers[peerA].dmState != dmStateNone || !uiB.peers[peerA].pendingDMOffer {
+		t.Fatalf("expected dmState=None and pendingDMOffer=true before bob verifies, got dmState=%d pending=%v idV=%v rmV=%v outB=%q",
+			uiB.peers[peerA].dmState, uiB.peers[peerA].pendingDMOffer, uiB.peers[peerA].pair.idVerified, uiB.peers[peerA].pair.roomVerified, outB.String())
+	}
+
+	// Now Bob verifies Alice -> pending DM offer auto-promotes so Bob can immediately /accept!
+	outB.Reset()
+	if err := uiB.SubmitLine([]byte("/verify alice " + sasStr)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outB.String(), "type /accept alice or /decline alice") {
+		t.Fatalf("expected pending DM offer promotion after /verify on bob, got: %s", outB.String())
+	}
+	if err := uiB.SubmitLine([]byte("/accept alice")); err != nil {
+		t.Fatal(err)
+	}
+	pump()
+	if uiA.peers[peerB].dmState != dmStateActive || uiB.peers[peerA].dmState != dmStateActive {
+		t.Fatalf("expected active DM after /verify -> /accept, got A=%d B=%d", uiA.peers[peerB].dmState, uiB.peers[peerA].dmState)
+	}
+
+	// Reconnecting peer with a new ephemeral key claiming "bob" must print key-change WARNING exactly ONCE.
+	idB2, err := newLocalIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idB2.Clear()
+	peerB2 := [e2eePeerIDLen]byte{0x22, 0xbb, 1, 2, 3, 4, 5, 6}
+	var outB2 bytes.Buffer
+	var sentB2 []outFrame
+	uiB2 := newClientUI(nil, &outB2, "bob", peerB2, idB2, nil, &rk, []byte(bare), func(ft byte, body []byte) error {
+		sentB2 = append(sentB2, outFrame{ft: ft, body: append([]byte(nil), body...)})
+		return nil
+	})
+	defer uiB2.Close()
+
+	uiA.HandlePeerLeave(peerB[:])
+	outA.Reset()
+	uiA.HandlePeerJoin(append(append([]byte(nil), peerB2[:]...), idB2.EncodePrekeyBundle()...))
+	uiB2.HandlePeerJoin(joinA)
+	for round := 0; round < 6; round++ {
+		aBatch := sentA
+		sentA = nil
+		for _, f := range aBatch {
+			fwd := append([]byte(nil), f.body...)
+			copy(fwd[:e2eePeerIDLen], peerA[:])
+			if f.ft == relayFramePairHS {
+				uiB2.HandlePairHS(fwd)
+			} else if f.ft == relayFramePairMsg {
+				uiB2.HandlePairMsg(fwd)
+			}
+		}
+		bBatch := sentB2
+		sentB2 = nil
+		for _, f := range bBatch {
+			fwd := append([]byte(nil), f.body...)
+			copy(fwd[:e2eePeerIDLen], peerB2[:])
+			if f.ft == relayFramePairHS {
+				uiA.HandlePairHS(fwd)
+			} else if f.ft == relayFramePairMsg {
+				uiA.HandlePairMsg(fwd)
+			}
+		}
+	}
+	if cnt := strings.Count(outA.String(), "WARNING: peer"); cnt != 1 {
+		t.Fatalf("expected exactly 1 nick key-change warning on reconnect, got %d in: %s", cnt, outA.String())
 	}
 }
 
