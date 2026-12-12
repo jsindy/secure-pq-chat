@@ -69,6 +69,14 @@ type relayRoom struct {
 	authPeers  map[[32]byte]authFailBucket
 }
 
+func (r *relayRoom) Clear() {
+	if r == nil {
+		return
+	}
+	zeroBytes(r.authKey[:])
+	zeroBytes(r.authTag[:])
+}
+
 type relayRoomClient struct {
 	conn      net.Conn
 	out       *relayRoomOutQueue
@@ -733,7 +741,11 @@ func runRelayRoomClientWithP2P(
 		return func(frameType byte, body []byte) error {
 			writeMu.Lock()
 			defer writeMu.Unlock()
-			return relayRoomWriteAll(conn, encodeRelayFrame(frameType, body), relayRoomIOTimeout)
+			werr := relayRoomWriteAll(conn, encodeRelayFrame(frameType, body), relayRoomIOTimeout)
+			if werr != nil && dialer != nil {
+				_ = conn.Close()
+			}
+			return werr
 		}
 	}
 
@@ -789,13 +801,26 @@ func runRelayRoomClientWithP2P(
 	if in != nil {
 		inputDone = make(chan error, 1)
 		go func() {
-			onLine := func(line []byte) error {
-				return ui.SubmitLine(line)
+			handleSubmitErr := func(err error) error {
+				if err == nil {
+					return nil
+				}
+				if dialer != nil {
+					// Transient socket write error during disconnect/reconnect:
+					// makeWriteFrame has already closed the broken conn so the
+					// main loop enters reconnect without killing ReadInput.
+					return nil
+				}
+				return err
 			}
 			if ui.IsTTY() {
-				inputDone <- ui.ReadInput(in, onLine)
+				inputDone <- ui.ReadInput(in, func(ln tuiSubmittedLine) error {
+					return handleSubmitErr(ui.SubmitLineTarget(ln))
+				})
 			} else {
-				inputDone <- readRelayClientInput(in, onLine)
+				inputDone <- readRelayClientInput(in, func(line []byte) error {
+					return handleSubmitErr(ui.SubmitLine(line))
+				})
 			}
 		}()
 	}
@@ -941,6 +966,7 @@ func runRelayRoomClientWithP2P(
 						break
 					}
 					closeCur()
+					ui.OnDisconnect()
 				} else {
 					if nextRC.conn != nil {
 						_ = nextRC.conn.Close()
@@ -976,10 +1002,13 @@ func readRelayClientInput(in io.Reader, sendMsg func(line []byte) error) error {
 		if !dropLine && lineLen > 0 {
 			err = sendMsg(lineBuf[:lineLen])
 		}
+		zeroBytes(lineBuf[:lineLen])
 		lineLen = 0
 		dropLine = false
 		return err
 	}
+	defer zeroBytes(tmp[:])
+	defer zeroBytes(lineBuf[:])
 
 	for {
 		n, err := in.Read(tmp[:])

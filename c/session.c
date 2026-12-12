@@ -91,11 +91,13 @@ static int ensure_dir_0700(const char *dir) {
         }
     }
     if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+    int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -1;
     struct stat st;
-    if (lstat(tmp, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid())
-        return -1;
-    if ((st.st_mode & 0077) != 0 && chmod(tmp, 0700) != 0) return -1;
-    return 0;
+    int ok = (fstat(dfd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid());
+    if (ok && (st.st_mode & 0077) != 0 && fchmod(dfd, 0700) != 0) ok = 0;
+    close(dfd);
+    return ok ? 0 : -1;
 }
 
 static int write_private_atomic(const char *path, const uint8_t *data, size_t len) {
@@ -155,14 +157,20 @@ void tc_delete_private_file(const char *path) {
         int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd >= 0) {
             struct stat fst;
-            if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 0 && fst.st_size <= 65536) {
+            if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) &&
+                fst.st_dev == lst.st_dev && fst.st_ino == lst.st_ino && fst.st_uid == geteuid() &&
+                fst.st_size > 0 && fst.st_size <= 65536) {
                 uint8_t z[512];
                 memset(z, 0, sizeof(z));
                 size_t rem = (size_t)fst.st_size;
                 while (rem > 0) {
                     size_t chunk = rem > sizeof(z) ? sizeof(z) : rem;
                     ssize_t w = write(fd, z, chunk);
-                    if (w <= 0) break;
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (w == 0) break;
                     rem -= (size_t)w;
                 }
                 (void)fsync(fd);
@@ -215,10 +223,11 @@ int tc_save_client_session(const char *path, const tc_saved_client_session *s) {
     return rc;
 }
 
-static void copy_field(char *dst, size_t dst_cap, const char *val, size_t vlen) {
-    if (vlen >= dst_cap) vlen = dst_cap - 1u;
+static int copy_field(char *dst, size_t dst_cap, const char *val, size_t vlen) {
+    if (vlen >= dst_cap) return -1;
     memcpy(dst, val, vlen);
     dst[vlen] = '\0';
+    return 0;
 }
 
 int tc_load_client_session(const char *path, uint64_t now,
@@ -243,7 +252,7 @@ int tc_load_client_session(const char *path, uint64_t now,
     }
     raw[rlen] = '\0';
 
-    int ver_ok = 0;
+    int ver_ok = 0, field_err = 0;
     size_t pos = 0;
     while (pos < rlen) {
         size_t start = pos;
@@ -263,17 +272,17 @@ int tc_load_client_session(const char *path, uint64_t now,
         if (klen == 1u && line[0] == 'v') {
             ver_ok = (vlen == 1u && val[0] == '1');
         } else if (klen == 4u && memcmp(line, "nick", 4u) == 0) {
-            copy_field(out->nick, sizeof(out->nick), val, vlen);
+            if (copy_field(out->nick, sizeof(out->nick), val, vlen) != 0) field_err = 1;
         } else if (klen == 6u && memcmp(line, "invite", 6u) == 0) {
-            copy_field(out->invite, sizeof(out->invite), val, vlen);
+            if (copy_field(out->invite, sizeof(out->invite), val, vlen) != 0) field_err = 1;
         } else if (klen == 9u && memcmp(line, "relay_map", 9u) == 0 && vlen > 0) {
-            copy_field(out->relay_map, sizeof(out->relay_map), val, vlen);
+            if (copy_field(out->relay_map, sizeof(out->relay_map), val, vlen) != 0) field_err = 1;
         } else if (klen == 8u && memcmp(line, "relay_ca", 8u) == 0) {
-            copy_field(out->relay_ca, sizeof(out->relay_ca), val, vlen);
+            if (copy_field(out->relay_ca, sizeof(out->relay_ca), val, vlen) != 0) field_err = 1;
         } else if (klen == 13u && memcmp(line, "identity_file", 13u) == 0) {
-            copy_field(out->identity_file, sizeof(out->identity_file), val, vlen);
+            if (copy_field(out->identity_file, sizeof(out->identity_file), val, vlen) != 0) field_err = 1;
         } else if (klen == 13u && memcmp(line, "trusted_peers", 13u) == 0) {
-            copy_field(out->trusted_peers, sizeof(out->trusted_peers), val, vlen);
+            if (copy_field(out->trusted_peers, sizeof(out->trusted_peers), val, vlen) != 0) field_err = 1;
         } else if (klen == 10u && memcmp(line, "relay_only", 10u) == 0) {
             out->relay_only = (vlen == 1u && val[0] == '1');
         } else if (klen == 7u && memcmp(line, "p2p_lan", 7u) == 0) {
@@ -283,7 +292,7 @@ int tc_load_client_session(const char *path, uint64_t now,
     OPENSSL_cleanse(raw, 8192u);
     free(raw);
 
-    if (!ver_ok || !valid_nick_str(out->nick) || !out->invite[0] ||
+    if (!ver_ok || field_err || !valid_nick_str(out->nick) || !out->invite[0] ||
         tc_invite_parse_with_room_key(out->invite, now, inv_out, room_key_out, has_room_key_out) != 0) {
         tc_saved_client_session_clear(out);
         OPENSSL_cleanse(inv_out, sizeof(*inv_out));
@@ -347,7 +356,7 @@ int tc_load_host_state(const char *path, uint64_t now, tc_saved_host_state *out)
     }
     raw[rlen] = '\0';
 
-    int ver_ok = 0;
+    int ver_ok = 0, field_err = 0;
     size_t pos = 0;
     while (pos < rlen) {
         size_t start = pos;
@@ -366,40 +375,64 @@ int tc_load_host_state(const char *path, uint64_t now, tc_saved_host_state *out)
         size_t vlen = llen - klen - 1u;
 
         char vbuf[8194];
-        if (vlen >= sizeof(vbuf)) continue;
+        if (vlen >= sizeof(vbuf)) { field_err = 1; continue; }
         memcpy(vbuf, val, vlen);
         vbuf[vlen] = '\0';
 
         if (klen == 1u && line[0] == 'v') {
             ver_ok = (vlen == 1u && vbuf[0] == '1');
         } else if (klen == 6u && memcmp(line, "region", 6u) == 0) {
-            char *ep = NULL;
-            unsigned long v = strtoul(vbuf, &ep, 10);
-            if (ep && *ep == '\0' && v >= 1ul && v <= 65535ul) out->region = (uint16_t)v;
+            if (vlen > 0 && vbuf[0] >= '0' && vbuf[0] <= '9') {
+                char *ep = NULL;
+                errno = 0;
+                unsigned long v = strtoul(vbuf, &ep, 10);
+                if (errno == 0 && ep && ep != vbuf && *ep == '\0' && v >= 1ul && v <= 65535ul)
+                    out->region = (uint16_t)v;
+                else
+                    field_err = 1;
+            } else {
+                field_err = 1;
+            }
         } else if (klen == 7u && memcmp(line, "expires", 7u) == 0) {
-            char *ep = NULL;
-            unsigned long long v = strtoull(vbuf, &ep, 10);
-            if (ep && *ep == '\0') out->expires = (uint64_t)v;
+            if (vlen > 0 && vbuf[0] >= '0' && vbuf[0] <= '9') {
+                char *ep = NULL;
+                errno = 0;
+                unsigned long long v = strtoull(vbuf, &ep, 10);
+                if (errno == 0 && ep && ep != vbuf && *ep == '\0')
+                    out->expires = (uint64_t)v;
+                else
+                    field_err = 1;
+            } else {
+                field_err = 1;
+            }
         } else if (klen == 16u && memcmp(line, "admission_secret", 16u) == 0) {
             size_t dl = 0;
-            if (hex_decode(vbuf, out->admission_secret, 32u, &dl) != 0 || dl != 32u)
+            if (hex_decode(vbuf, out->admission_secret, 32u, &dl) != 0 || dl != 32u) {
                 memset(out->admission_secret, 0, 32u);
+                field_err = 1;
+            }
         } else if (klen == 9u && memcmp(line, "derp_priv", 9u) == 0) {
             size_t dl = 0;
-            if (hex_decode(vbuf, out->derp_priv, 32u, &dl) != 0 || dl != 32u)
+            if (hex_decode(vbuf, out->derp_priv, 32u, &dl) != 0 || dl != 32u) {
                 memset(out->derp_priv, 0, 32u);
+                field_err = 1;
+            }
         } else if (klen == 16u && memcmp(line, "tls_ed25519_seed", 16u) == 0) {
             size_t dl = 0;
-            if (hex_decode(vbuf, out->tls_ed25519_seed, 32u, &dl) != 0 || dl != 32u)
+            if (hex_decode(vbuf, out->tls_ed25519_seed, 32u, &dl) != 0 || dl != 32u) {
                 memset(out->tls_ed25519_seed, 0, 32u);
+                field_err = 1;
+            }
         } else if (klen == 12u && memcmp(line, "tls_cert_der", 12u) == 0) {
             size_t dl = 0;
             if (hex_decode(vbuf, out->tls_cert_der, sizeof(out->tls_cert_der), &dl) == 0)
                 out->tls_cert_der_len = dl;
+            else
+                field_err = 1;
         } else if (klen == 9u && memcmp(line, "relay_map", 9u) == 0 && vlen > 0) {
-            copy_field(out->relay_map, sizeof(out->relay_map), vbuf, vlen);
+            if (copy_field(out->relay_map, sizeof(out->relay_map), vbuf, vlen) != 0) field_err = 1;
         } else if (klen == 8u && memcmp(line, "relay_ca", 8u) == 0) {
-            copy_field(out->relay_ca, sizeof(out->relay_ca), vbuf, vlen);
+            if (copy_field(out->relay_ca, sizeof(out->relay_ca), vbuf, vlen) != 0) field_err = 1;
         } else if (klen == 10u && memcmp(line, "relay_only", 10u) == 0) {
             out->relay_only = (vlen == 1u && vbuf[0] == '1');
         } else if (klen == 7u && memcmp(line, "p2p_lan", 7u) == 0) {
@@ -410,7 +443,8 @@ int tc_load_host_state(const char *path, uint64_t now, tc_saved_host_state *out)
     OPENSSL_cleanse(raw, 16384u);
     free(raw);
 
-    if (!ver_ok || out->region == 0 || out->expires <= now ||
+    if (!ver_ok || field_err || out->region == 0 || out->expires <= now ||
+        out->expires - now > TC_RELAY_INVITE_MAX_FUTURE ||
         sodium_is_zero(out->admission_secret, 32u) ||
         sodium_is_zero(out->derp_priv, 32u) ||
         sodium_is_zero(out->tls_ed25519_seed, 32u) ||

@@ -123,10 +123,9 @@ func parseRelayInviteWithRoomKey(s string, now time.Time) (inv relayInvite, room
 }
 
 func formatRelayInviteWithRoomKey(bareInvite []byte, roomKey [relayRoomKeyBytes]byte) []byte {
-	enc := encodeRoomKey(roomKey)
-	out := make([]byte, len(bareInvite)+1+len(enc))
+	out := make([]byte, len(bareInvite)+1+relayRoomKeyChars)
 	copy(out, bareInvite)
 	out[len(bareInvite)] = '#'
-	copy(out[len(bareInvite)+1:], enc)
+	base64.RawURLEncoding.Encode(out[len(bareInvite)+1:], roomKey[:])
 	return out
 }

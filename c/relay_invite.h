@@ -6,6 +6,7 @@
 #define TC_ROOM_KEY_CHARS 43
 #define TC_RELAY_INVITE_WITH_KEY_CHARS (TC_RELAY_INVITE_CHARS + 1 + TC_ROOM_KEY_CHARS)
 #define TC_RELAY_INVITE_INPUT_MAX 256
+#define TC_RELAY_INVITE_MAX_FUTURE UINT64_C(605100)
 typedef struct {
     uint16_t region;
     uint64_t expires;

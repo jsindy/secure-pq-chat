@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -86,24 +87,22 @@ func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	info, err := os.Lstat(dir)
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return errors.New("session directory must be a real directory, not a symlink")
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return err
-		}
-	}
+	defer unix.Close(fd)
 	var st unix.Stat_t
-	if err := unix.Stat(dir, &st); err != nil {
+	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
 	if st.Uid != uint32(os.Geteuid()) {
 		return errors.New("session directory is not owned by current user")
+	}
+	if st.Mode&0o077 != 0 {
+		if err := unix.Fchmod(fd, 0o700); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -191,12 +190,14 @@ func saveClientSessionFile(path string, s *savedClientSession) error {
 	if path == "" || s == nil || !validNick([]byte(s.Nick)) || len(s.Invite) == 0 {
 		return errors.New("invalid client session")
 	}
-	if !validSingleLine(s.RelayMap) || !validSingleLine(s.RelayCA) ||
+	if bytes.ContainsAny(s.Invite, "\r\n\x00") ||
+		!validSingleLine(s.RelayMap) || !validSingleLine(s.RelayCA) ||
 		!validSingleLine(s.IdentityFile) || !validSingleLine(s.TrustedPeers) {
 		return errors.New("invalid session path value")
 	}
 	var buf bytes.Buffer
-	defer zeroBytes(buf.Bytes())
+	buf.Grow(512 + len(s.Invite) + len(s.RelayMap) + len(s.RelayCA) + len(s.IdentityFile) + len(s.TrustedPeers))
+	defer func() { zeroBytes(buf.Bytes()) }()
 	fmt.Fprintf(&buf, "v=1\nnick=%s\ninvite=", s.Nick)
 	buf.Write(s.Invite)
 	fmt.Fprintf(&buf, "\nrelay_map=%s\nrelay_ca=%s\nidentity_file=%s\ntrusted_peers=%s\nrelay_only=%d\np2p_lan=%d\n",
@@ -215,35 +216,36 @@ func loadClientSessionFile(path string, now time.Time) (*savedClientSession, rel
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	verOK := false
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] == '#' {
 			continue
 		}
-		k, v, ok := strings.Cut(line, "=")
+		kb, vb, ok := bytes.Cut(line, []byte("="))
 		if !ok {
 			continue
 		}
-		switch k {
+		switch string(kb) {
 		case "v":
-			verOK = (v == "1")
+			verOK = bytes.Equal(vb, []byte("1"))
 		case "nick":
-			s.Nick = v
+			s.Nick = string(vb)
 		case "invite":
-			s.Invite = []byte(v)
+			zeroBytes(s.Invite)
+			s.Invite = append([]byte(nil), vb...)
 		case "relay_map":
-			if v != "" {
-				s.RelayMap = v
+			if len(vb) > 0 {
+				s.RelayMap = string(vb)
 			}
 		case "relay_ca":
-			s.RelayCA = v
+			s.RelayCA = string(vb)
 		case "identity_file":
-			s.IdentityFile = v
+			s.IdentityFile = string(vb)
 		case "trusted_peers":
-			s.TrustedPeers = v
+			s.TrustedPeers = string(vb)
 		case "relay_only":
-			s.RelayOnly = (v == "1")
+			s.RelayOnly = bytes.Equal(vb, []byte("1"))
 		case "p2p_lan":
-			s.P2PLAN = (v == "1")
+			s.P2PLAN = bytes.Equal(vb, []byte("1"))
 		}
 	}
 	if !verOK || !validNick([]byte(s.Nick)) || len(s.Invite) == 0 {
@@ -259,20 +261,35 @@ func loadClientSessionFile(path string, now time.Time) (*savedClientSession, rel
 }
 
 func saveHostStateFile(path string, h *savedHostState) error {
-	if path == "" || h == nil || h.Region == 0 || len(h.TLSCertDER) == 0 {
+	if path == "" || h == nil || h.Region == 0 || len(h.TLSCertDER) == 0 || len(h.TLSCertDER) > 4096 {
 		return errors.New("invalid host state")
 	}
 	if !validSingleLine(h.RelayMap) || !validSingleLine(h.RelayCA) {
 		return errors.New("invalid host state path value")
 	}
+	var admHex, derpHex, seedHex [64]byte
+	defer zeroBytes(admHex[:])
+	defer zeroBytes(derpHex[:])
+	defer zeroBytes(seedHex[:])
+	hex.Encode(admHex[:], h.AdmissionSecret[:])
+	hex.Encode(derpHex[:], h.DERPPriv[:])
+	hex.Encode(seedHex[:], h.TLSEd25519Seed[:])
+	certHex := make([]byte, len(h.TLSCertDER)*2)
+	defer zeroBytes(certHex)
+	hex.Encode(certHex, h.TLSCertDER)
+
 	var buf bytes.Buffer
-	defer zeroBytes(buf.Bytes())
-	fmt.Fprintf(&buf, "v=1\nregion=%d\nexpires=%d\nadmission_secret=%s\nderp_priv=%s\ntls_ed25519_seed=%s\ntls_cert_der=%s\nrelay_map=%s\nrelay_ca=%s\nrelay_only=%d\np2p_lan=%d\n",
-		h.Region, h.Expires,
-		hex.EncodeToString(h.AdmissionSecret[:]),
-		hex.EncodeToString(h.DERPPriv[:]),
-		hex.EncodeToString(h.TLSEd25519Seed[:]),
-		hex.EncodeToString(h.TLSCertDER),
+	buf.Grow(512 + len(certHex) + len(h.RelayMap) + len(h.RelayCA))
+	defer func() { zeroBytes(buf.Bytes()) }()
+	fmt.Fprintf(&buf, "v=1\nregion=%d\nexpires=%d\nadmission_secret=", h.Region, h.Expires)
+	buf.Write(admHex[:])
+	buf.WriteString("\nderp_priv=")
+	buf.Write(derpHex[:])
+	buf.WriteString("\ntls_ed25519_seed=")
+	buf.Write(seedHex[:])
+	buf.WriteString("\ntls_cert_der=")
+	buf.Write(certHex)
+	fmt.Fprintf(&buf, "\nrelay_map=%s\nrelay_ca=%s\nrelay_only=%d\np2p_lan=%d\n",
 		h.RelayMap, h.RelayCA, boolToInt(h.RelayOnly), boolToInt(h.P2PLAN))
 	return writePrivateFileAtomic(path, buf.Bytes())
 }
@@ -288,59 +305,69 @@ func loadHostStateFile(path string, now time.Time) (*savedHostState, error) {
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	verOK := false
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] == '#' {
 			continue
 		}
-		k, v, ok := strings.Cut(line, "=")
+		kb, vb, ok := bytes.Cut(line, []byte("="))
 		if !ok {
 			continue
 		}
-		switch k {
+		switch string(kb) {
 		case "v":
-			verOK = (v == "1")
+			verOK = bytes.Equal(vb, []byte("1"))
 		case "region":
-			if n, perr := strconv.ParseUint(v, 10, 16); perr == nil {
+			if n, perr := strconv.ParseUint(string(vb), 10, 16); perr == nil {
 				h.Region = uint16(n)
 			}
 		case "expires":
-			if n, perr := strconv.ParseUint(v, 10, 64); perr == nil {
+			if n, perr := strconv.ParseUint(string(vb), 10, 64); perr == nil {
 				h.Expires = n
 			}
 		case "admission_secret":
-			if b, herr := hex.DecodeString(v); herr == nil && len(b) == 32 {
-				copy(h.AdmissionSecret[:], b)
-				zeroBytes(b)
+			if len(vb) == 64 {
+				if dn, herr := hex.Decode(h.AdmissionSecret[:], vb); herr != nil || dn != 32 {
+					zeroBytes(h.AdmissionSecret[:])
+				}
 			}
 		case "derp_priv":
-			if b, herr := hex.DecodeString(v); herr == nil && len(b) == 32 {
-				copy(h.DERPPriv[:], b)
-				zeroBytes(b)
+			if len(vb) == 64 {
+				if dn, herr := hex.Decode(h.DERPPriv[:], vb); herr != nil || dn != 32 {
+					zeroBytes(h.DERPPriv[:])
+				}
 			}
 		case "tls_ed25519_seed":
-			if b, herr := hex.DecodeString(v); herr == nil && len(b) == 32 {
-				copy(h.TLSEd25519Seed[:], b)
-				zeroBytes(b)
+			if len(vb) == 64 {
+				if dn, herr := hex.Decode(h.TLSEd25519Seed[:], vb); herr != nil || dn != 32 {
+					zeroBytes(h.TLSEd25519Seed[:])
+				}
 			}
 		case "tls_cert_der":
-			if b, herr := hex.DecodeString(v); herr == nil && len(b) > 0 && len(b) <= 4096 {
-				h.TLSCertDER = b
+			if len(vb) > 0 && len(vb)%2 == 0 && len(vb)/2 <= 4096 {
+				b := make([]byte, len(vb)/2)
+				if dn, herr := hex.Decode(b, vb); herr == nil && dn > 0 {
+					zeroBytes(h.TLSCertDER)
+					h.TLSCertDER = b[:dn]
+				} else {
+					zeroBytes(b)
+				}
 			}
 		case "relay_map":
-			if v != "" {
-				h.RelayMap = v
+			if len(vb) > 0 {
+				h.RelayMap = string(vb)
 			}
 		case "relay_ca":
-			h.RelayCA = v
+			h.RelayCA = string(vb)
 		case "relay_only":
-			h.RelayOnly = (v == "1")
+			h.RelayOnly = bytes.Equal(vb, []byte("1"))
 		case "p2p_lan":
-			h.P2PLAN = (v == "1")
+			h.P2PLAN = bytes.Equal(vb, []byte("1"))
 		}
 	}
 	var zero [32]byte
 	n := now.Unix()
 	if !verOK || n <= 0 || h.Region == 0 || h.Expires <= uint64(n) ||
+		h.Expires-uint64(n) > relayInviteMaxFuture ||
 		subtle.ConstantTimeCompare(h.AdmissionSecret[:], zero[:]) == 1 ||
 		subtle.ConstantTimeCompare(h.DERPPriv[:], zero[:]) == 1 ||
 		subtle.ConstantTimeCompare(h.TLSEd25519Seed[:], zero[:]) == 1 ||
@@ -368,11 +395,15 @@ func promptSavedSessionChoice(ctx context.Context, summary, prompt string) (int,
 		var line [64]byte
 		n := 0
 		var b [1]byte
+		gotEOF := false
 		for {
 			rn, err := os.Stdin.Read(b[:])
 			if err != nil || rn != 1 {
 				if ctx.Err() != nil {
 					return sessionChoiceNew, ctx.Err()
+				}
+				if errors.Is(err, io.EOF) {
+					gotEOF = true
 				}
 				break
 			}
@@ -383,6 +414,9 @@ func promptSavedSessionChoice(ctx context.Context, summary, prompt string) (int,
 				line[n] = b[0]
 				n++
 			}
+		}
+		if gotEOF && n == 0 {
+			return sessionChoiceNew, io.EOF
 		}
 		ans := strings.ToLower(strings.TrimSpace(string(line[:n])))
 		switch ans {

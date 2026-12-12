@@ -762,6 +762,9 @@ func computeP2PDataTag(authKey, sender, receiver [32]byte, tcr3 []byte) [p2pData
 }
 
 func (l *relayP2PLink) getPeerLocked(pub [32]byte, create bool) *p2pPeerState {
+	if l.peers == nil {
+		return nil
+	}
 	if p := l.peers[pub]; p != nil {
 		return p
 	}

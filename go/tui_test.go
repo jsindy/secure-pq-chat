@@ -111,12 +111,12 @@ func TestTUILineEditingAndHistory(t *testing.T) {
 
 	// Submit lines and verify Up/Down history with draft restoration.
 	lines, stop, eof := ui.feedTTYLocked([]byte("\r"))
-	if stop || eof || len(lines) != 1 || string(lines[0]) != "world" {
-		t.Fatalf("submit 1 got lines=%q stop=%v eof=%v", lines, stop, eof)
+	if stop || eof || len(lines) != 1 || string(lines[0].data) != "world" {
+		t.Fatalf("submit 1 got lines=%+v stop=%v eof=%v", lines, stop, eof)
 	}
 	lines, _, _ = ui.feedTTYLocked([]byte("second\r"))
-	if len(lines) != 1 || string(lines[0]) != "second" {
-		t.Fatalf("submit 2 got lines=%q", lines)
+	if len(lines) != 1 || string(lines[0].data) != "second" {
+		t.Fatalf("submit 2 got lines=%+v", lines)
 	}
 	ui.feedTTYLocked([]byte("draft"))
 	ui.feedTTYLocked([]byte("\033[A")) // Up -> "second"
@@ -574,4 +574,29 @@ func TestTUIDMCloseWipesHistory(t *testing.T) {
 		t.Fatalf("offline /close failed to close DM tab: curTab=%d used=%v", uiA.curTab, uiA.tabs[offIdx].used)
 	}
 	assertAllZero("alice offline", [][]byte{offBuf})
+
+	// Verify DM close race cannot broadcast private DM plaintext to #general:
+	// simulate ReadInput capturing a DM line on Bob's DM tab just before Alice's
+	// innerDMClose switches Bob's curTab to #general.
+	uiB.openDMTabLocked(peerA, "alice")
+	raceIdx := uiB.findDMTabByPeerLocked(peerA)
+	uiB.switchTabLocked(raceIdx)
+	raceLines, _, _ := uiB.feedTTYLocked([]byte("PRIVATE_DM_MUST_NOT_LEAK_TO_GENERAL\r"))
+	if len(raceLines) != 1 || !raceLines[0].isDM || raceLines[0].peerID != peerA {
+		t.Fatalf("expected DM target metadata captured on feedTTYLocked, got %+v", raceLines)
+	}
+	// Remote close arrives before SubmitLineTarget runs, switching Bob to tab 0 (#general).
+	uiB.wipeTabLocked(raceIdx)
+	uiB.switchTabLocked(0)
+	sentB = nil
+	outB.Reset()
+	if err := uiB.SubmitLineTarget(raceLines[0]); err != nil {
+		t.Fatal(err)
+	}
+	if len(sentB) != 0 {
+		t.Fatalf("DM plaintext leaked to #general after DM close race: sent %d frames", len(sentB))
+	}
+	if !strings.Contains(outB.String(), "DM was closed — message not sent") {
+		t.Fatalf("expected drop notice on DM close race, got %q", outB.String())
+	}
 }

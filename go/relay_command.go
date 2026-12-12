@@ -227,6 +227,19 @@ func runRelayCommand(args []string) error {
 
 	var clientSessionPath string
 	var hostStatePath string
+	var pendingHostState *savedHostState
+	defer func() {
+		if pendingHostState != nil {
+			pendingHostState.Clear()
+		}
+		if inner != nil {
+			for i := range inner.Certificates {
+				if pk, ok := inner.Certificates[i].PrivateKey.(ed25519.PrivateKey); ok {
+					zeroBytes(pk)
+				}
+			}
+		}
+	}()
 
 	if host {
 		if !*noSave {
@@ -252,7 +265,9 @@ func runRelayCommand(args []string) error {
 				}
 				if choice == sessionChoiceUse {
 					cfg, pin, lerr := loadRelayTLSHost(saved.TLSEd25519Seed, saved.TLSCertDER, now)
-					if lerr == nil {
+					if lerr != nil {
+						fmt.Fprintf(os.Stderr, "warning: could not resume saved host TLS state (%v); starting new room\n", lerr)
+					} else {
 						inv.Region = saved.Region
 						inv.Expires = saved.Expires
 						inv.AdmissionSecret = saved.AdmissionSecret
@@ -300,7 +315,7 @@ func runRelayCommand(args []string) error {
 				return err
 			}
 			if hostStatePath != "" {
-				hs := &savedHostState{
+				pendingHostState = &savedHostState{
 					Region:          inv.Region,
 					Expires:         inv.Expires,
 					AdmissionSecret: inv.AdmissionSecret,
@@ -312,11 +327,10 @@ func runRelayCommand(args []string) error {
 					RelayOnly:       *relayOnly,
 					P2PLAN:          *p2pLAN,
 				}
-				_ = saveHostStateFile(hostStatePath, hs)
-				hs.Clear()
+			} else {
+				zeroBytes(certDER)
 			}
 			zeroBytes(tlsSeed[:])
-			zeroBytes(certDER)
 		}
 	} else {
 		if !*noSave {
@@ -375,13 +389,11 @@ func runRelayCommand(args []string) error {
 						*p2pLAN = saved.P2PLAN
 					}
 					resumedClient = true
-				} else {
-					zeroBytes(sInv.AdmissionSecret[:])
-					zeroBytes(sRK[:])
-					if choice == sessionChoiceDelete {
-						deletePrivateFile(clientSessionPath)
-					}
+				} else if choice == sessionChoiceDelete {
+					deletePrivateFile(clientSessionPath)
 				}
+				zeroBytes(sInv.AdmissionSecret[:])
+				zeroBytes(sRK[:])
 				saved.Clear()
 			} else if *sessionFile == "" {
 				// Auto-prune expired/corrupt default client session silently.
@@ -441,6 +453,7 @@ func runRelayCommand(args []string) error {
 		if err != nil {
 			return err
 		}
+		defer room.Clear()
 		printedInvite := false
 		backoff := 500 * time.Millisecond
 		for ctx.Err() == nil {
@@ -482,6 +495,11 @@ func runRelayCommand(args []string) error {
 								_ = p2p.Close()
 								_ = link.Close()
 								return terr
+							}
+							if pendingHostState != nil && hostStatePath != "" {
+								_ = saveHostStateFile(hostStatePath, pendingHostState)
+								pendingHostState.Clear()
+								pendingHostState = nil
 							}
 							if _, terr = fmt.Fprintln(os.Stdout, token); terr != nil {
 								_ = mux.Close()

@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <termios.h>
@@ -308,14 +309,19 @@ static conn_t *srv_find_peer_id(server_t *srv, const uint8_t pid[TC_PEER_ID_LEN]
 static int srv_handle_frame(server_t *srv, conn_t *c, uint8_t type, const uint8_t *p, size_t len) {
     int64_t now = now_ms();
     if (c->state == ST_AUTH) {
-        if (!srv_auth_allowed(srv, c->peer_pub, now)) return 0;
+        if (!srv_auth_allowed(srv, c->peer_pub, now)) {
+            if (queue_frame(c, 'E', (const uint8_t *)"error", 5u)) (void)flush_write(c, now);
+            return 0;
+        }
         if (type != 'A' || len < 2u + TC_PREKEY_BUNDLE_LEN) {
             srv_record_auth_fail(srv, c->peer_pub, now);
+            if (queue_frame(c, 'E', (const uint8_t *)"error", 5u)) (void)flush_write(c, now);
             return 0;
         }
         size_t plen = ((size_t)p[0] << 8) | p[1];
         if (plen < 16u || plen > TC_SECRET_MAX || 2u + plen + TC_PREKEY_BUNDLE_LEN != len) {
             srv_record_auth_fail(srv, c->peer_pub, now);
+            if (queue_frame(c, 'E', (const uint8_t *)"error", 5u)) (void)flush_write(c, now);
             return 0;
         }
 
@@ -326,6 +332,7 @@ static int srv_handle_frame(server_t *srv, conn_t *c, uint8_t type, const uint8_
         int b_ok = (tc_parse_verify_prekey_bundle(bundle_raw, TC_PREKEY_BUNDLE_LEN, &tmp_bundle) == 0);
         if (!pw_ok || !b_ok) {
             srv_record_auth_fail(srv, c->peer_pub, now);
+            if (queue_frame(c, 'E', (const uint8_t *)"error", 5u)) (void)flush_write(c, now);
             return 0;
         }
         srv_clear_auth_fail(srv, c->peer_pub);
@@ -774,7 +781,6 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                     cur_p2p = 0;
                     sent_cand_gen = 0;
                     auth_dl = now_ms() + TC_HS_TIMEOUT_MS;
-                    backoff_ms = 500;
                     continue;
                 }
                 next_retry_ms = now_ms() + backoff_ms;
@@ -784,7 +790,9 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
             struct pollfd pstdin = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
             int pr = poll(&pstdin, 1, 50);
             if (pr < 0 && errno != EINTR) break;
-            if (pr > 0 && (pstdin.revents & (POLLIN | POLLHUP))) {
+            if (pr > 0 && (pstdin.revents & (POLLERR | POLLNVAL)) && !(pstdin.revents & POLLIN)) {
+                stdin_open = 0;
+            } else if (pr > 0 && (pstdin.revents & (POLLIN | POLLHUP))) {
                 uint8_t tmp[512];
                 ssize_t r = read(STDIN_FILENO, tmp, sizeof(tmp));
                 if (ui->active) {
@@ -802,6 +810,7 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                             if (tmp[i] == '\n') {
                                 while (inlen > 0 && inbuf[inlen - 1u] == '\r') inlen--;
                                 if (!drop_line && inlen > 0) tc_ui_submit_line(ui, inbuf, inlen);
+                                OPENSSL_cleanse(inbuf, sizeof(inbuf));
                                 inlen = 0; drop_line = 0;
                             } else if (!drop_line) {
                                 if (inlen < TC_MSG_MAX) inbuf[inlen++] = (char)tmp[i];
@@ -810,6 +819,7 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                         }
                     } else if (errno != EAGAIN && errno != EINTR) stdin_open = 0;
                 }
+                OPENSSL_cleanse(tmp, sizeof(tmp));
             }
             continue;
         }
@@ -868,6 +878,7 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                             uint8_t t = c.rbuf[2], *p = c.rbuf + 3;
                             if (t == 'O' && !authed && flen == TC_PEER_ID_LEN) {
                                 authed = 1;
+                                backoff_ms = 500;
                                 if (c.wlen == c.woff) OPENSSL_cleanse(c.wbuf, c.wcap);
                                 int first_connect = !ever_authed;
                                 if (first_connect) {
@@ -957,7 +968,10 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                 if (!ok) conn_lost = 1;
             }
 
-            if (!conn_lost && pr > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP))) {
+            if (!conn_lost && pr > 0 && nfds == 2 && (pfds[1].revents & (POLLERR | POLLNVAL)) &&
+                !(pfds[1].revents & POLLIN)) {
+                stdin_open = 0;
+            } else if (!conn_lost && pr > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP))) {
                 uint8_t tmp[512];
                 ssize_t r = read(STDIN_FILENO, tmp, sizeof(tmp));
                 if (ui->active) {
@@ -975,12 +989,14 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                     if (r == 0) {
                         stdin_open = 0;
                         if (inlen > 0 && !drop_line) tc_ui_submit_line(ui, inbuf, inlen);
+                        OPENSSL_cleanse(inbuf, sizeof(inbuf));
                         inlen = 0;
                     } else if (r > 0) {
                         for (ssize_t i = 0; i < r; i++) {
                             if (tmp[i] == '\n') {
                                 while (inlen > 0 && inbuf[inlen - 1u] == '\r') inlen--;
                                 if (!drop_line && inlen > 0) tc_ui_submit_line(ui, inbuf, inlen);
+                                OPENSSL_cleanse(inbuf, sizeof(inbuf));
                                 inlen = 0; drop_line = 0;
                             } else if (!drop_line) {
                                 if (inlen < TC_MSG_MAX) inbuf[inlen++] = (char)tmp[i];
@@ -989,6 +1005,7 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                         }
                     } else if (errno != EAGAIN && errno != EINTR) stdin_open = 0;
                 }
+                OPENSSL_cleanse(tmp, sizeof(tmp));
             }
         }
 
@@ -1014,6 +1031,7 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
     }
 
     if (g_stop && ever_authed) rc = 0;
+    OPENSSL_cleanse(inbuf, sizeof(inbuf));
     tc_ui_cleanup(ui);
     OPENSSL_cleanse(ui, sizeof(*ui));
     free(ui);
@@ -1045,7 +1063,7 @@ static int read_hidden_ex(const char *prompt, uint8_t *out, size_t cap, size_t *
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
     if (tcsetattr(fd, TCSAFLUSH, &raw) != 0) { close(fd); return -1; }
-    (void)write(fd, prompt, strlen(prompt));
+    if (write(fd, prompt, strlen(prompt)) < 0) {}
     size_t used = 0;
     int ok = 0, overflow = 0;
     while (!g_stop) {
@@ -1082,7 +1100,7 @@ static int read_hidden_ex(const char *prompt, uint8_t *out, size_t cap, size_t *
         else overflow = 1;
     }
     (void)tcsetattr(fd, TCSAFLUSH, &old);
-    (void)write(fd, "\n", 1);
+    if (write(fd, "\n", 1) < 0) {}
     close(fd);
     if (!ok) { OPENSSL_cleanse(out, cap); return -1; }
     if (!is_invite) {
@@ -1188,7 +1206,7 @@ static int prompt_saved_session_choice(const char *summary, const char *prompt) 
     for (int attempt = 1; attempt <= 3 && !g_stop; attempt++) {
         fprintf(stderr, "%s", prompt);
         fflush(stderr);
-        if (!fgets(line, sizeof(line), stdin)) break;
+        if (!fgets(line, sizeof(line), stdin)) return -1;
         size_t len = strlen(line);
         while (len > 0 && is_ascii_space((uint8_t)line[len - 1u])) line[--len] = '\0';
         size_t start = 0;
@@ -1206,7 +1224,7 @@ static int prompt_saved_session_choice(const char *summary, const char *prompt) 
             fprintf(stderr, "invalid choice (Enter = resume, 'n' = new, 'd' = delete) - try again (%d left)\n", 3 - attempt);
         }
     }
-    return TC_SESSION_NEW;
+    return g_stop ? -1 : TC_SESSION_NEW;
 }
 
 static int cli_opts_parse(cli_opts *o, int argc, char **argv, int host) {
@@ -1296,6 +1314,7 @@ static int run_relay_cli(int argc, char **argv, int host) {
     char err[256];
 
     tc_relay_invite invite = {0};
+    tc_saved_host_state *pending_host_state = NULL;
     uint8_t derp_priv[32] = {0};
     tc_derp *derp = NULL;
     tc_relay_mux *mux = NULL;
@@ -1329,10 +1348,18 @@ static int run_relay_cli(int argc, char **argv, int host) {
                     choice = prompt_saved_session_choice(
                         summary, "Resume saved host session or start new? [Enter = resume, 'n' = new room, 'd' = delete saved]: ");
                 }
+                if (g_stop || choice < 0) {
+                    tc_saved_host_state_clear(saved);
+                    free(saved);
+                    rc = g_stop ? 0 : 1;
+                    goto finish;
+                }
                 if (choice == TC_SESSION_USE) {
                     SSL_CTX *lctx = tc_relay_tls_host_load(saved->tls_ed25519_seed, saved->tls_cert_der,
                                                            saved->tls_cert_der_len, invite.host_cert_pin);
-                    if (lctx) {
+                    if (!lctx) {
+                        fprintf(stderr, "warning: could not resume saved host TLS state; starting new room\n");
+                    } else {
                         invite.region = saved->region;
                         invite.expires = saved->expires;
                         memcpy(invite.admission_secret, saved->admission_secret, 32u);
@@ -1374,10 +1401,11 @@ static int run_relay_cli(int argc, char **argv, int host) {
                 (void)snprintf(hs->relay_ca, sizeof(hs->relay_ca), "%s", ca_buf);
                 hs->relay_only = o.relay_only;
                 hs->p2p_lan = o.p2p_lan;
-                (void)tc_save_host_state(state_path, hs);
+                pending_host_state = hs;
+            } else {
+                tc_saved_host_state_clear(hs);
+                free(hs);
             }
-            tc_saved_host_state_clear(hs);
-            free(hs);
         }
     } else {
         if (!o.no_save) {
@@ -1401,6 +1429,14 @@ static int run_relay_cli(int argc, char **argv, int host) {
                                    s_has_rk ? "room-key" : "manual /verify", exp_str);
                     choice = prompt_saved_session_choice(
                         summary, "Join saved session or start new? [Enter = rejoin saved, 'n' = new session, 'd' = delete saved]: ");
+                }
+                if (g_stop || choice < 0) {
+                    OPENSSL_cleanse(&s_inv, sizeof(s_inv));
+                    OPENSSL_cleanse(s_rk, sizeof(s_rk));
+                    tc_saved_client_session_clear(saved);
+                    free(saved);
+                    rc = g_stop ? 0 : 1;
+                    goto finish;
                 }
                 if (choice == TC_SESSION_USE) {
                     invite = s_inv;
@@ -1543,6 +1579,12 @@ static int run_relay_cli(int argc, char **argv, int host) {
                         if (!printed_invite) {
                             fprintf(stderr, "DERP relay region %u at %s\n", (unsigned)invite.region, ep.host);
                             if (tc_invite_encode(&invite, (uint64_t)time(NULL), token) != 0) goto finish;
+                            if (pending_host_state && state_path[0]) {
+                                (void)tc_save_host_state(state_path, pending_host_state);
+                                tc_saved_host_state_clear(pending_host_state);
+                                free(pending_host_state);
+                                pending_host_state = NULL;
+                            }
                             puts(token); fflush(stdout);
                             OPENSSL_cleanse(token, sizeof(token));
                             printed_invite = 1;
@@ -1589,6 +1631,10 @@ static int run_relay_cli(int argc, char **argv, int host) {
     }
 
 finish:
+    if (pending_host_state) {
+        tc_saved_host_state_clear(pending_host_state);
+        free(pending_host_state);
+    }
     if (mux) tc_relay_mux_stop(mux);
     if (derp) tc_derp_close(derp);
     if (ctx) SSL_CTX_free(ctx);

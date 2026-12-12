@@ -171,10 +171,18 @@ static tc_room_peer *find_peer_by_ref(tc_client_ui *ui, const char *ref) {
     }
     for (size_t i = 0; i < TC_MAX_PEERS; i++) {
         if (ui->peers[i].used && tc_pair_can_channel(&ui->peers[i].pair) &&
-            (strcasecmp(ui->peers[i].display_nick, ref) == 0 || strcasecmp(ui->peers[i].nick, ref) == 0))
+            strcasecmp(ui->peers[i].display_nick, ref) == 0)
             return &ui->peers[i];
     }
-    return NULL;
+    tc_room_peer *nick_match = NULL;
+    for (size_t i = 0; i < TC_MAX_PEERS; i++) {
+        if (ui->peers[i].used && tc_pair_can_channel(&ui->peers[i].pair) &&
+            strcasecmp(ui->peers[i].nick, ref) == 0) {
+            if (nick_match) return NULL;
+            nick_match = &ui->peers[i];
+        }
+    }
+    return nick_match;
 }
 
 static int peer_chan_index(const tc_room_peer *p, const uint8_t cid[TC_CHAN_ID_LEN]) {
@@ -264,11 +272,29 @@ static int find_dm_tab_by_peer(const tc_client_ui *ui, const uint8_t peer_id[TC_
     return -1;
 }
 
+static void wipe_tab(tc_client_ui *ui, size_t idx);
+static void wipe_dm_input_history(tc_client_ui *ui, const uint8_t peer_id[TC_PEER_ID_LEN], int on_tab);
+
 static int open_dm_tab(tc_client_ui *ui, const uint8_t peer_id[TC_PEER_ID_LEN], const char *name) {
     int idx = find_dm_tab_by_peer(ui, peer_id);
     if (idx >= 0) {
         (void)snprintf(ui->tabs[idx].name, sizeof(ui->tabs[idx].name), "%s", name);
         return idx;
+    }
+    /* Replace any orphaned offline DM tab with the same nick (e.g. after reconnect). */
+    for (size_t i = 1u; i < TC_MAX_TABS; i++) {
+        if (ui->tabs[i].used && ui->tabs[i].is_dm && strcasecmp(ui->tabs[i].name, name) == 0 &&
+            find_peer_by_id(ui, ui->tabs[i].peer_id) == NULL) {
+            uint8_t old_peer[TC_PEER_ID_LEN];
+            memcpy(old_peer, ui->tabs[i].peer_id, TC_PEER_ID_LEN);
+            wipe_tab(ui, i);
+            wipe_dm_input_history(ui, old_peer, ui->cur_tab == i);
+            ui->tabs[i].used = 1;
+            ui->tabs[i].is_dm = 1;
+            memcpy(ui->tabs[i].peer_id, peer_id, TC_PEER_ID_LEN);
+            (void)snprintf(ui->tabs[i].name, sizeof(ui->tabs[i].name), "%s", name);
+            return (int)i;
+        }
     }
     for (size_t i = 1u; i < TC_MAX_TABS; i++) {
         if (!ui->tabs[i].used) {
@@ -512,6 +538,7 @@ static void tui_redraw_input(tc_client_ui *t) {
     size_t len = 0;
     tui_append_input_bar(t, buf, sizeof(buf), &len);
     tui_write_all(buf, len);
+    OPENSSL_cleanse(buf, sizeof(buf));
 }
 
 static void tui_redraw_bars(tc_client_ui *t) {
@@ -522,6 +549,7 @@ static void tui_redraw_bars(tc_client_ui *t) {
     tui_append_hint_bar(t, buf, sizeof(buf), &len);
     tui_append_input_bar(t, buf, sizeof(buf), &len);
     tui_write_all(buf, len);
+    OPENSSL_cleanse(buf, sizeof(buf));
 }
 
 static void tui_clear_focus_unread(tc_client_ui *t) {
@@ -694,6 +722,7 @@ static void append_tab_msg(tc_client_ui *t, size_t tab_idx, int64_t stamp, const
         tui_append_chat_line(t, buf, sizeof(buf), &len, stamp, sn, st);
         tui_append_input_bar(t, buf, sizeof(buf), &len);
         tui_write_all(buf, len);
+        OPENSSL_cleanse(buf, sizeof(buf));
     } else {
         tab->unread = 1;
         tui_redraw_bars(t);
@@ -1404,6 +1433,7 @@ void tc_ui_on_chan_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
         append_tab_msg(ui, (size_t)idx, (int64_t)time(NULL), disp, clean);
         tui_notify_incoming(ui);
     }
+    OPENSSL_cleanse(clean, sizeof(clean));
     OPENSSL_cleanse(raw_text, sizeof(raw_text));
 }
 
@@ -1461,6 +1491,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             }
             msg[pos < sizeof(msg) ? pos : sizeof(msg) - 1u] = '\0';
             tc_ui_print_sys(ui, msg);
+            OPENSSL_cleanse(msg, sizeof(msg));
             return;
         }
         if ((cmd_len == 6 && strncmp(buf, "/users", 6) == 0) ||
@@ -1502,6 +1533,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             }
             msg[pos < sizeof(msg) ? pos : sizeof(msg) - 1u] = '\0';
             tc_ui_print_sys(ui, msg);
+            OPENSSL_cleanse(msg, sizeof(msg));
             return;
         }
         if (cmd_len == 4 && strncmp(buf, "/sas", 4) == 0) {
@@ -1519,6 +1551,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             tc_format_sas(p->pair.sas, sas);
             (void)snprintf(msg, sizeof(msg), "%s (%s) [%s] | SAS %s", lbl, p->short_id, st, sas);
             tc_ui_print_sys(ui, msg);
+            OPENSSL_cleanse(msg, sizeof(msg));
             return;
         }
         if (cmd_len == 7 && strncmp(buf, "/invite", 7) == 0) {
@@ -1530,6 +1563,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
                 (void)snprintf(msg, sizeof(msg), "no room invite available");
             }
             tc_ui_print_sys(ui, msg);
+            OPENSSL_cleanse(msg, sizeof(msg));
             return;
         }
         if (cmd_len == 7 && strncmp(buf, "/verify", 7) == 0) {
@@ -1597,6 +1631,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             tui_switch_tab(ui, (size_t)idx);
             (void)snprintf(msg, sizeof(msg), "sent DM consent request to %s (waiting for /accept...)", lbl);
             tc_ui_print_sys(ui, msg);
+            OPENSSL_cleanse(msg, sizeof(msg));
             return;
         }
         if (cmd_len == 7 && strncmp(buf, "/accept", 7) == 0) {
@@ -1697,11 +1732,19 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
         }
         if (cmd_len == 7 && strncmp(buf, "/switch", 7) == 0) {
             if (!arg) { tc_ui_print_sys(ui, "usage: /switch <#channel|nick>"); return; }
+            int match = -1;
             for (size_t i = 0; i < TC_MAX_TABS; i++) {
                 if (ui->tabs[i].used && strcasecmp(ui->tabs[i].name, arg) == 0) {
-                    tui_switch_tab(ui, i);
-                    return;
+                    if (!ui->tabs[i].is_dm || find_peer_by_id(ui, ui->tabs[i].peer_id) != NULL) {
+                        match = (int)i;
+                        break;
+                    }
+                    if (match < 0) match = (int)i;
                 }
+            }
+            if (match >= 0) {
+                tui_switch_tab(ui, (size_t)match);
+                return;
             }
             tc_ui_print_sys(ui, "no open tab with that name");
             return;
@@ -1744,10 +1787,12 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
     char clean[TC_MSG_MAX + 1u];
     tc_sanitize_text((const uint8_t *)buf, len, clean, sizeof(clean));
     size_t clen = strlen(clean);
-    if (clen == 0) return;
+    if (clen == 0) { OPENSSL_cleanse(buf, sizeof(buf)); return; }
 
     if (ui->disconnected) {
         tc_ui_print_sys(ui, "offline — waiting to reconnect (Ctrl-C to quit)");
+        OPENSSL_cleanse(clean, sizeof(clean));
+        OPENSSL_cleanse(buf, sizeof(buf));
         return;
     }
 
@@ -1763,6 +1808,8 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
                                     &kid, &seq,
                                     pkt + TC_CHAN_ID_LEN + 12u, TC_MAX_BUCKET + TC_GCM_TAG_LEN, &ct_len) != 0) {
             tc_ui_print_sys(ui, "failed to encrypt channel message");
+            OPENSSL_cleanse(clean, sizeof(clean));
+            OPENSSL_cleanse(buf, sizeof(buf));
             return;
         }
         memcpy(pkt, tab->chan_id, TC_CHAN_ID_LEN);
@@ -1771,27 +1818,29 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
         if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, 'C', pkt, TC_CHAN_ID_LEN + 12u + ct_len);
         OPENSSL_cleanse(pkt, TC_CHAN_ID_LEN + 12u + ct_len);
         append_tab_msg(ui, ui->cur_tab, (int64_t)time(NULL), ui->nick, clean);
+        OPENSSL_cleanse(clean, sizeof(clean));
+        OPENSSL_cleanse(buf, sizeof(buf));
         return;
     }
 
     tc_room_peer *p = find_peer_by_id(ui, tab->peer_id);
-    if (!p) { tc_ui_print_sys(ui, "peer is offline (use /close)"); return; }
+    if (!p) { tc_ui_print_sys(ui, "peer is offline (use /close)"); goto done_send; }
     /* HARD GATE: require BOTH independent identity verification AND explicit DM consent. */
     if (!tc_pair_can_dm(&p->pair)) {
         tc_ui_print_sys(ui, "blocked: peer is not identity-verified — verify first with /verify");
-        return;
+        goto done_send;
     }
     if (p->dm_state == TC_DM_OUTGOING) {
         tc_ui_print_sys(ui, "waiting for peer to /accept DM consent...");
-        return;
+        goto done_send;
     }
     if (p->dm_state == TC_DM_INCOMING) {
         tc_ui_print_sys(ui, "type /accept to consent or /decline to reject this DM");
-        return;
+        goto done_send;
     }
     if (p->dm_state != TC_DM_ACTIVE) {
         tc_ui_print_sys(ui, "DM not active — use /dm <nick> to request consent or /close");
-        return;
+        goto done_send;
     }
     uint8_t inner[1u + TC_MSG_MAX];
     inner[0] = TC_INNER_DM_TEXT;
@@ -1799,6 +1848,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
     send_pair_inner(ui, p, inner, 1u + clen);
     OPENSSL_cleanse(inner, 1u + clen);
     append_tab_msg(ui, ui->cur_tab, (int64_t)time(NULL), ui->nick, clean);
+done_send:
     OPENSSL_cleanse(clean, sizeof(clean));
     OPENSSL_cleanse(buf, sizeof(buf));
 }
@@ -2099,9 +2149,14 @@ void tc_ui_feed_tty(tc_client_ui *ui, const uint8_t *buf, size_t len, int *stop_
                 ui->hist_pos = -1;
                 OPENSSL_cleanse(ui->hist_draft, sizeof(ui->hist_draft));
                 ui->hist_draft_len = 0;
+                int was_dm = (ui->tabs[ui->cur_tab].used && ui->tabs[ui->cur_tab].is_dm);
                 tc_ui_submit_line(ui, copy, l);
                 OPENSSL_cleanse(copy, sizeof(copy));
                 dirty = 1;
+                if (was_dm && !(ui->tabs[ui->cur_tab].used && ui->tabs[ui->cur_tab].is_dm)) {
+                    /* Stop processing remaining bytes in a multi-line paste if DM just closed. */
+                    break;
+                }
             }
         } else if (b == 0x7fu || b == 0x08u) {
             if (ui->cursor > 0) {

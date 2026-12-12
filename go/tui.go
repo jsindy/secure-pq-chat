@@ -102,6 +102,12 @@ type outFrame struct {
 	body []byte
 }
 
+type tuiSubmittedLine struct {
+	data   []byte
+	isDM   bool
+	peerID [e2eePeerIDLen]byte
+}
+
 // ircTUI owns the v4 client E2EE state machine (hard peer verification gate,
 // separate DM consent gate, multi-party Sender Key channels) and renders an
 // IRC-style split TTY view (or plain text when piped).
@@ -337,22 +343,22 @@ func (t *ircTUI) Close() {
 }
 
 func (t *ircTUI) flushFrames(frames []outFrame) error {
+	defer func() {
+		for _, f := range frames {
+			zeroBytes(f.body)
+		}
+	}()
 	t.mu.Lock()
 	wf := t.writeFrame
 	disc := t.disconnected
 	t.mu.Unlock()
 	if wf == nil || disc {
-		for _, f := range frames {
-			zeroBytes(f.body)
-		}
 		return nil
 	}
 	for _, f := range frames {
 		if err := wf(f.ft, f.body); err != nil {
-			zeroBytes(f.body)
 			return err
 		}
-		zeroBytes(f.body)
 	}
 	return nil
 }
@@ -599,7 +605,7 @@ func (t *ircTUI) HandlePeerJoin(body []byte) {
 	}
 	var peerID [e2eePeerIDLen]byte
 	copy(peerID[:], body[:e2eePeerIDLen])
-	if peerID == [e2eePeerIDLen]byte{} || peerID == t.myPeerID {
+	if peerID == [e2eePeerIDLen]byte{} {
 		return
 	}
 	bundle, err := parseAndVerifyPrekeyBundle(body[e2eePeerIDLen:])
@@ -609,6 +615,10 @@ func (t *ircTUI) HandlePeerJoin(body []byte) {
 
 	var frames []outFrame
 	t.mu.Lock()
+	if peerID == t.myPeerID {
+		t.mu.Unlock()
+		return
+	}
 	if _, exists := t.peers[peerID]; exists {
 		t.mu.Unlock()
 		return
@@ -1100,14 +1110,31 @@ func (t *ircTUI) findPeerByRefLocked(ref string) *roomPeer {
 		return nil
 	}
 	for _, p := range t.peers {
-		if p.pair.canChannel() && (strings.EqualFold(p.displayNick, ref) || strings.EqualFold(p.nick, ref)) {
+		if p.pair.canChannel() && strings.EqualFold(p.displayNick, ref) {
 			return p
 		}
 	}
-	return nil
+	var nickMatch *roomPeer
+	for _, p := range t.peers {
+		if p.pair.canChannel() && strings.EqualFold(p.nick, ref) {
+			if nickMatch != nil {
+				return nil
+			}
+			nickMatch = p
+		}
+	}
+	return nickMatch
 }
 
 func (t *ircTUI) SubmitLine(raw []byte) error {
+	return t.submitLineTargeted(raw, false, [e2eePeerIDLen]byte{})
+}
+
+func (t *ircTUI) SubmitLineTarget(ln tuiSubmittedLine) error {
+	return t.submitLineTargeted(ln.data, ln.isDM, ln.peerID)
+}
+
+func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eePeerIDLen]byte) error {
 	line := string(raw)
 	if len(line) == 0 {
 		return nil
@@ -1495,8 +1522,13 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 			idx := -1
 			for i := range t.tabs {
 				if t.tabs[i].used && strings.EqualFold(t.tabs[i].name, target) {
-					idx = i
-					break
+					if !t.tabs[i].isDM || t.peers[t.tabs[i].peerID] != nil {
+						idx = i
+						break
+					}
+					if idx < 0 {
+						idx = i
+					}
 				}
 			}
 			if idx < 0 {
@@ -1566,6 +1598,11 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 		return nil
 	}
 	tab := &t.tabs[t.curTab]
+	if expectDM && (!tab.isDM || tab.peerID != expectPeer) {
+		t.mu.Unlock()
+		t.PrintSysTab(0, "DM was closed — message not sent")
+		return nil
+	}
 	if !tab.isDM {
 		if tab.needRotate {
 			frames = append(frames, t.rotateChannelKeyLocked(tab)...)
@@ -1697,6 +1734,16 @@ func (t *ircTUI) openDMTabLocked(peerID [e2eePeerIDLen]byte, name string) int {
 	if idx := t.findDMTabByPeerLocked(peerID); idx >= 0 {
 		t.tabs[idx].name = name
 		return idx
+	}
+	// Replace any orphaned offline DM tab with the same nick (e.g. after reconnect).
+	for i := 1; i < tuiMaxTabs; i++ {
+		if t.tabs[i].used && t.tabs[i].isDM && strings.EqualFold(t.tabs[i].name, name) && t.peers[t.tabs[i].peerID] == nil {
+			oldPeer := t.tabs[i].peerID
+			t.wipeTabLocked(i)
+			t.wipeDMInputHistoryLocked(oldPeer, t.curTab == i)
+			t.tabs[i] = tuiTab{used: true, isDM: true, name: name, peerID: peerID}
+			return i
+		}
 	}
 	for i := 1; i < tuiMaxTabs; i++ {
 		if !t.tabs[i].used {
@@ -2309,6 +2356,7 @@ func (t *ircTUI) redrawInputLocked() {
 	var b bytes.Buffer
 	t.appendInputBarLocked(&b)
 	_, _ = t.out.Write(b.Bytes())
+	zeroBytes(b.Bytes())
 }
 
 func (t *ircTUI) redrawBarsLocked() {
@@ -2320,6 +2368,7 @@ func (t *ircTUI) redrawBarsLocked() {
 	t.appendHintBarLocked(&b)
 	t.appendInputBarLocked(&b)
 	_, _ = t.out.Write(b.Bytes())
+	zeroBytes(b.Bytes())
 }
 
 func (t *ircTUI) fullRedrawLocked() {
@@ -2547,7 +2596,7 @@ func (t *ircTUI) dispatchCSILocked(final byte, dirty *bool) {
 	}
 }
 
-func (t *ircTUI) feedTTYLocked(data []byte) (lines [][]byte, stop bool, eof bool) {
+func (t *ircTUI) feedTTYLocked(data []byte) (lines []tuiSubmittedLine, stop bool, eof bool) {
 	dirty := false
 	for _, b := range data {
 		if t.escState == 1 {
@@ -2694,6 +2743,11 @@ func (t *ircTUI) feedTTYLocked(data []byte) (lines [][]byte, stop bool, eof bool
 		case b == '\r' || b == '\n':
 			if len(t.input) > 0 {
 				cp := append([]byte(nil), t.input...)
+				isDM := t.tabs[t.curTab].used && t.tabs[t.curTab].isDM
+				var peerID [e2eePeerIDLen]byte
+				if isDM {
+					peerID = t.tabs[t.curTab].peerID
+				}
 				t.pushHistoryLocked(cp)
 				zeroBytes(t.input)
 				t.input = t.input[:0]
@@ -2702,7 +2756,7 @@ func (t *ircTUI) feedTTYLocked(data []byte) (lines [][]byte, stop bool, eof bool
 				t.histPos = -1
 				zeroBytes(t.histDraft)
 				t.histDraft = nil
-				lines = append(lines, cp)
+				lines = append(lines, tuiSubmittedLine{data: cp, isDM: isDM, peerID: peerID})
 				dirty = true
 			}
 		case b == 0x7f || b == 0x08: // Backspace before cursor
@@ -2735,21 +2789,25 @@ func (t *ircTUI) feedTTYLocked(data []byte) (lines [][]byte, stop bool, eof bool
 	return lines, false, false
 }
 
-func (t *ircTUI) ReadInput(in io.Reader, onLine func([]byte) error) error {
+func (t *ircTUI) ReadInput(in io.Reader, onLine func(tuiSubmittedLine) error) error {
 	var tmp [256]byte
+	defer zeroBytes(tmp[:])
 	for {
 		n, err := in.Read(tmp[:])
 		if n > 0 {
 			t.mu.Lock()
 			lines, stop, eof := t.feedTTYLocked(tmp[:n])
 			t.mu.Unlock()
+			zeroBytes(tmp[:n])
 
-			for _, ln := range lines {
-				if lerr := onLine(ln); lerr != nil {
-					zeroBytes(ln)
+			for i := range lines {
+				if lerr := onLine(lines[i]); lerr != nil {
+					for j := i; j < len(lines); j++ {
+						zeroBytes(lines[j].data)
+					}
 					return lerr
 				}
-				zeroBytes(ln)
+				zeroBytes(lines[i].data)
 			}
 			if stop {
 				return errTUIInt
