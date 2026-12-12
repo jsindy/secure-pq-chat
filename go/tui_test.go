@@ -665,3 +665,52 @@ func TestTUIDMCloseWipesHistory(t *testing.T) {
 		t.Fatalf("expected drop notice on DM close race, got %q", outB.String())
 	}
 }
+
+func TestTUIStartupBanner(t *testing.T) {
+	var out bytes.Buffer
+	ui := newTestTTYUI(&out)
+
+	// Plain TTY (NO_COLOR): appends 6 banner lines without SGR color codes.
+	ui.useColor = false
+	ui.appendBannerLocked()
+	if ui.tabs[0].count != len(tuiBannerPlain) {
+		t.Fatalf("banner tab line count=%d, want %d", ui.tabs[0].count, len(tuiBannerPlain))
+	}
+	var plainBuf bytes.Buffer
+	for i := 0; i < ui.tabs[0].count; i++ {
+		ln := ui.tabs[0].lines[i]
+		ui.appendChatLineLocked(&plainBuf, ln.stamp, ln.nick, ln.text)
+	}
+	gotPlain := plainBuf.String()
+	for _, want := range tuiBannerPlain {
+		if !strings.Contains(gotPlain, want) {
+			t.Fatalf("plain banner missing line %q", want)
+		}
+	}
+	if strings.Contains(gotPlain, "\033[1;36m") {
+		t.Fatalf("plain banner unexpectedly emitted color codes: %q", gotPlain)
+	}
+
+	// Colored TTY: emits BitchX ANSI palette with clean resets.
+	ui.useColor = true
+	var colorBuf bytes.Buffer
+	for i := 0; i < ui.tabs[0].count; i++ {
+		ln := ui.tabs[0].lines[i]
+		ui.appendChatLineLocked(&colorBuf, ln.stamp, ln.nick, ln.text)
+	}
+	gotColor := colorBuf.String()
+	for _, want := range tuiBannerColor {
+		if !strings.Contains(gotColor, want) {
+			t.Fatalf("colored banner missing line %q", want)
+		}
+	}
+
+	// Non-TTY must not emit startup banner lines.
+	var nonTTYOut bytes.Buffer
+	nonTTY := newTestTTYUI(&nonTTYOut)
+	nonTTY.active = false
+	nonTTY.appendBannerLocked()
+	if nonTTY.tabs[0].count != 0 {
+		t.Fatalf("non-TTY banner count=%d, want 0", nonTTY.tabs[0].count)
+	}
+}

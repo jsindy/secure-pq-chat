@@ -514,14 +514,55 @@ static void tui_append_input_bar(tc_client_ui *t, char *buf, size_t cap, size_t 
     sb_printf(buf, cap, len, "\033[%d;%zuH", t->rows - 1, cur_col);
 }
 
+static const char *const k_tui_banner_plain[6] = {
+    ".-=:==================================================================:=-.",
+    "   ____ ____ ____ __  __ ___  ____    ___  ____    ____ __ __ ___  _____",
+    "  / __// __// __// / / // _ \\/ __/   / _ \\/ __ \\  / __// // // _ |/_  __/",
+    " _\\ \\ / _/ / /_ / /_/ // , _/ _/ -- / ___/ /_/ /-/ /_ / _  // __ | / /",
+    "/___//___/ \\__/ \\____//_/|_/___/   /_/   \\___\\_\\ \\__//_//_//_/ |_|/_/",
+    "'-=[ secure-pq-chat :: X25519+ML-KEM-768 :: E2EE AES-256-GCM :: /help ]=-'"
+};
+
+static const char *const k_tui_banner_color[6] = {
+    "\033[90m.-\033[1;34m=:\033[34m==================================================================\033[1;34m:=\033[90m-.\033[0m",
+    "\033[1;37m   ____ ____ ____ __  __ ___  ____    ___  ____    ____ __ __ ___  _____\033[0m",
+    "\033[1;36m  / __// __// __// / / // _ \\/ __/   / _ \\/ __ \\  / __// // // _ |/_  __/\033[0m",
+    "\033[36m _\\ \\ / _/ / /_ / /_/ // , _/ _/ \033[1;34m--\033[36m / ___/ /_/ /\033[1;34m-\033[36m/ /_ / _  // __ | / /\033[0m",
+    "\033[1;34m/___//___/ \\__/ \\____//_/|_/___/   /_/   \\___\\_\\ \\__//_//_//_/ |_|/_/\033[0m",
+    "\033[90m'-\033[1;34m=[\033[0m \033[1;37msecure-pq-chat\033[0m \033[90m::\033[0m \033[36mX25519+ML-KEM-768\033[0m \033[90m::\033[0m \033[36mE2EE AES-256-GCM\033[0m \033[90m::\033[0m \033[33m/help\033[0m \033[1;34m]=\033[90m-'\033[0m"
+};
+
+static void tui_append_banner(tc_client_ui *t) {
+    if (!t || !t->active) return;
+    tc_tui_tab *tab = &t->tabs[0];
+    for (size_t i = 0; i < 6u; i++) {
+        tc_tui_line *ln = &tab->lines[tab->head];
+        OPENSSL_cleanse(ln, sizeof(*ln));
+        ln->stamp = (int64_t)i;
+        ln->nick[0] = '*';
+        ln->nick[1] = '!';
+        ln->nick[2] = '\0';
+        (void)snprintf(ln->text, sizeof(ln->text), "%s", k_tui_banner_plain[i]);
+        tab->head = (tab->head + 1u) % TC_TAB_LINES;
+        if (tab->count < TC_TAB_LINES) tab->count++;
+    }
+}
+
 static void tui_append_chat_line(const tc_client_ui *t, char *buf, size_t cap, size_t *len,
                                  int64_t stamp, const char *sn, const char *st) {
+    sb_printf(buf, cap, len, "\033[%d;1H\r\n", t->rows - 3);
+    if (strcmp(sn, "*!") == 0) {
+        if (stamp >= 0 && (size_t)stamp < 6u) {
+            sb_str(buf, cap, len, t->use_color ? k_tui_banner_color[(size_t)stamp]
+                                               : k_tui_banner_plain[(size_t)stamp]);
+        }
+        return;
+    }
     time_t tt = (stamp > 0) ? (time_t)stamp : time(NULL);
     struct tm tm_msg;
     if (!localtime_r(&tt, &tm_msg)) memset(&tm_msg, 0, sizeof(tm_msg));
     char ts[16];
     (void)snprintf(ts, sizeof(ts), "%02d:%02d:%02d", tm_msg.tm_hour, tm_msg.tm_min, tm_msg.tm_sec);
-    sb_printf(buf, cap, len, "\033[%d;1H\r\n", t->rows - 3);
     if (strcmp(sn, "*") == 0) {
         if (t->use_color) sb_printf(buf, cap, len, "\033[90m[%s]\033[0m \033[33m* %s\033[0m", ts, st);
         else sb_printf(buf, cap, len, "[%s] * %s", ts, st);
@@ -814,6 +855,7 @@ void tc_ui_init(tc_client_ui *ui,
     ui->active = 1;
     const char enable_focus[] = "\033[?1004h";
     tui_write_all(enable_focus, sizeof(enable_focus) - 1u);
+    tui_append_banner(ui);
     tui_full_redraw(ui);
 }
 

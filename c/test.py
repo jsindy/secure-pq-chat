@@ -1,5 +1,5 @@
 from pathlib import Path
-import os, shlex, stat, subprocess, sys, tempfile
+import os, pty, select, shlex, stat, subprocess, sys, tempfile
 
 if len(sys.argv) < 2:
     raise SystemExit("usage: test.py C_BIN [OPENSSL]")
@@ -129,6 +129,14 @@ int main(void) {
     assert(ui != NULL);
     uint8_t my_id[TC_PEER_ID_LEN] = {1,2,3,4,5,6,7,8};
     tc_ui_init(ui, "alice", my_id, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (getenv("TC_TEST_TTY") != NULL) {
+        assert(ui->active == 1 && ui->tabs[0].count == 6u);
+        tc_ui_cleanup(ui);
+        free(ui);
+        return 0;
+    }
+    /* Non-TTY init must leave #general empty (no startup banner emitted). */
+    assert(ui->active == 0 && ui->tabs[0].count == 0u);
 
     int stop = 0, eof = 0;
     /* Basic typing + left arrow + middle insert */
@@ -416,4 +424,40 @@ int main(void) {
     rc3 = run([str(tui_bin)], env=env)
     assert rc3.returncode == 0, (rc3.stdout, rc3.stderr)
 
-print("C v4 unit & fail-closed checks passed: keygen-id, no-OS-nick gate, 0600 enforcement, tc4 invite vectors, TUI editing & focus.")
+    # 6. verify TTY startup banner renders in both color and NO_COLOR modes
+    for no_color in (False, True):
+        master, slave = pty.openpty()
+        try:
+            benv = dict(os.environ, TC_TEST_TTY="1")
+            if no_color:
+                benv["NO_COLOR"] = "1"
+            else:
+                benv.pop("NO_COLOR", None)
+            p = subprocess.Popen([str(tui_bin)], stdin=slave, stdout=slave, stderr=slave, env=benv)
+            os.close(slave)
+            slave = -1
+            out = bytearray()
+            while True:
+                rlist, _, _ = select.select([master], [], [], 2.0)
+                if not rlist:
+                    break
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out.extend(chunk)
+            assert p.wait(timeout=5) == 0
+            text = out.decode("utf-8", errors="replace")
+            assert "secure-pq-chat" in text and "X25519+ML-KEM-768" in text, repr(text)
+            if no_color:
+                assert "\033[1;36m" not in text, repr(text)
+            else:
+                assert "\033[1;36m" in text and "\033[1;37m" in text, repr(text)
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            os.close(master)
+
+print("C v4 unit & fail-closed checks passed: keygen-id, no-OS-nick gate, 0600 enforcement, tc4 invite vectors, TUI editing, banner & focus.")

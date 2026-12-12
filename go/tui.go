@@ -37,6 +37,24 @@ const (
 	notifyModeOff
 )
 
+var tuiBannerPlain = [6]string{
+	".-=:==================================================================:=-.",
+	"   ____ ____ ____ __  __ ___  ____    ___  ____    ____ __ __ ___  _____",
+	"  / __// __// __// / / // _ \\/ __/   / _ \\/ __ \\  / __// // // _ |/_  __/",
+	" _\\ \\ / _/ / /_ / /_/ // , _/ _/ -- / ___/ /_/ /-/ /_ / _  // __ | / /",
+	"/___//___/ \\__/ \\____//_/|_/___/   /_/   \\___\\_\\ \\__//_//_//_/ |_|/_/",
+	"'-=[ secure-pq-chat :: X25519+ML-KEM-768 :: E2EE AES-256-GCM :: /help ]=-'",
+}
+
+var tuiBannerColor = [6]string{
+	"\033[90m.-\033[1;34m=:\033[34m==================================================================\033[1;34m:=\033[90m-.\033[0m",
+	"\033[1;37m   ____ ____ ____ __  __ ___  ____    ___  ____    ____ __ __ ___  _____\033[0m",
+	"\033[1;36m  / __// __// __// / / // _ \\/ __/   / _ \\/ __ \\  / __// // // _ |/_  __/\033[0m",
+	"\033[36m _\\ \\ / _/ / /_ / /_/ // , _/ _/ \033[1;34m--\033[36m / ___/ /_/ /\033[1;34m-\033[36m/ /_ / _  // __ | / /\033[0m",
+	"\033[1;34m/___//___/ \\__/ \\____//_/|_/___/   /_/   \\___\\_\\ \\__//_//_//_/ |_|/_/\033[0m",
+	"\033[90m'-\033[1;34m=[\033[0m \033[1;37msecure-pq-chat\033[0m \033[90m::\033[0m \033[36mX25519+ML-KEM-768\033[0m \033[90m::\033[0m \033[36mE2EE AES-256-GCM\033[0m \033[90m::\033[0m \033[33m/help\033[0m \033[1;34m]=\033[90m-'\033[0m",
+}
+
 var errTUIInt = errors.New("tui interrupt")
 
 func nickColorCodeBytes(nick []byte) int {
@@ -239,6 +257,7 @@ func newClientUI(
 	t.mu.Lock()
 	_, _ = io.WriteString(t.out, "\033[?1004h")
 	t.querySizeLocked()
+	t.appendBannerLocked()
 	t.fullRedrawLocked()
 	t.mu.Unlock()
 
@@ -2380,9 +2399,39 @@ func formatChatStamp(stamp int64) string {
 	return tm.Format("15:04:05")
 }
 
+func (t *ircTUI) appendBannerLocked() {
+	if !t.active {
+		return
+	}
+	tab := &t.tabs[0]
+	for i := range tuiBannerPlain {
+		zeroBytes(tab.lines[tab.head].nick)
+		zeroBytes(tab.lines[tab.head].text)
+		tab.lines[tab.head] = tuiLine{
+			stamp: int64(i),
+			nick:  []byte("*!"),
+			text:  append([]byte(nil), tuiBannerPlain[i]...),
+		}
+		tab.head = (tab.head + 1) % tuiTabLines
+		if tab.count < tuiTabLines {
+			tab.count++
+		}
+	}
+}
+
 func (t *ircTUI) appendChatLineLocked(b *bytes.Buffer, stamp int64, sn, st []byte) {
-	ts := formatChatStamp(stamp)
 	fmt.Fprintf(b, "\033[%d;1H\r\n", t.rows-3)
+	if len(sn) == 2 && sn[0] == '*' && sn[1] == '!' {
+		if stamp >= 0 && int(stamp) < len(tuiBannerPlain) {
+			if t.useColor {
+				b.WriteString(tuiBannerColor[stamp])
+			} else {
+				b.WriteString(tuiBannerPlain[stamp])
+			}
+		}
+		return
+	}
+	ts := formatChatStamp(stamp)
 	if len(sn) == 1 && sn[0] == '*' {
 		if t.useColor {
 			fmt.Fprintf(b, "\033[90m[%s]\033[0m \033[33m* ", ts)
