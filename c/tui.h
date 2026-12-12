@@ -11,12 +11,19 @@
 #define TC_MAX_TABS      16u
 #define TC_TAB_LINES     128u
 #define TC_MAX_SEEN_NICK 64u
+#define TC_HIST_MAX      32u
 
 enum {
     TC_DM_NONE     = 0,
     TC_DM_OUTGOING = 1,
     TC_DM_INCOMING = 2,
     TC_DM_ACTIVE   = 3
+};
+
+enum {
+    TC_NOTIFY_AUTO   = 0,
+    TC_NOTIFY_ALWAYS = 1,
+    TC_NOTIFY_OFF    = 2
 };
 
 typedef int (*tc_send_frame_fn)(void *ctx, uint8_t frame_type, const uint8_t *payload, size_t len);
@@ -76,6 +83,16 @@ typedef struct {
     int rows;
     int cols;
     int esc_state;
+    char esc_buf[32];
+    size_t esc_len;
+    int focused;
+    int focus_seen;
+    int notify_mode;
+    unsigned int unfocused_unread;
+    int64_t last_notify_ms;
+    int is_apple_terminal;
+    int is_kitty;
+    int in_mux;
     struct termios orig_term;
 
     char nick[TC_NICK_MAX + 1u];
@@ -90,6 +107,14 @@ typedef struct {
 
     char input[TC_MSG_MAX + 1u];
     size_t inlen;
+    size_t cursor;
+    size_t view_start;
+    char hist[TC_HIST_MAX][TC_MSG_MAX + 1u];
+    size_t hist_head;
+    size_t hist_count;
+    int hist_pos;
+    char hist_draft[TC_MSG_MAX + 1u];
+    size_t hist_draft_len;
     tc_tui_tab tabs[TC_MAX_TABS];
     size_t cur_tab;
 } tc_client_ui;

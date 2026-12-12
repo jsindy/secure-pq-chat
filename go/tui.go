@@ -21,11 +21,16 @@ import (
 const (
 	tuiMaxTabs  = 16
 	tuiTabLines = 128
+	tuiHistMax  = 32
 
 	dmStateNone = iota
 	dmStateOutgoing
 	dmStateIncoming
 	dmStateActive
+
+	notifyModeAuto = iota
+	notifyModeAlways
+	notifyModeOff
 )
 
 var errTUIInt = errors.New("tui interrupt")
@@ -107,7 +112,26 @@ type ircTUI struct {
 	seenNickKeys map[string][32]byte // lowercase nick -> first verified idPub
 
 	input     []byte
+	cursor    int
+	viewStart int
 	escState  int
+	escBuf    [32]byte
+	escLen    int
+	hist      [tuiHistMax][]byte
+	histHead  int
+	histCount int
+	histPos   int
+	histDraft []byte
+
+	focused         bool
+	focusSeen       bool
+	notifyMode      int
+	unfocusedUnread int
+	lastNotify      time.Time
+	isAppleTerminal bool
+	isKitty         bool
+	inMux           bool
+
 	tabs      [tuiMaxTabs]tuiTab
 	curTab    int
 	winchCh   chan os.Signal
@@ -124,15 +148,21 @@ func newClientUI(
 	writeFrame func(frameType byte, body []byte) error,
 ) *ircTUI {
 	t := &ircTUI{
-		out:          out,
-		nick:         nick,
-		myPeerID:     myPeerID,
-		localID:      localID,
-		trustedPeers: trustedPeers,
-		writeFrame:   writeFrame,
-		peers:        make(map[[e2eePeerIDLen]byte]*roomPeer),
-		seenNickKeys: make(map[string][32]byte),
-		input:        make([]byte, 0, relayRoomMaxMsg),
+		out:             out,
+		nick:            nick,
+		myPeerID:        myPeerID,
+		localID:         localID,
+		trustedPeers:    trustedPeers,
+		writeFrame:      writeFrame,
+		peers:           make(map[[e2eePeerIDLen]byte]*roomPeer),
+		seenNickKeys:    make(map[string][32]byte),
+		input:           make([]byte, 0, relayRoomMaxMsg),
+		histPos:         -1,
+		focused:         true,
+		notifyMode:      notifyModeAuto,
+		isAppleTerminal: os.Getenv("TERM_PROGRAM") == "Apple_Terminal",
+		isKitty:         os.Getenv("KITTY_WINDOW_ID") != "",
+		inMux:           os.Getenv("TMUX") != "" || os.Getenv("STY") != "",
 	}
 	genID := computeChannelID("#general")
 	t.tabs[0] = tuiTab{used: true, isDM: false, name: "#general", chanID: genID}
@@ -163,6 +193,7 @@ func newClientUI(
 	t.stopWinch = make(chan struct{})
 
 	t.mu.Lock()
+	_, _ = io.WriteString(t.out, "\033[?1004h")
 	t.querySizeLocked()
 	t.fullRedrawLocked()
 	t.mu.Unlock()
@@ -206,13 +237,21 @@ func (t *ircTUI) Close() {
 	for i := range t.tabs {
 		t.tabs[i].myChain.Clear()
 	}
+	zeroBytes(t.input)
+	t.input = t.input[:0]
+	zeroBytes(t.histDraft)
+	t.histDraft = nil
+	for i := range t.hist {
+		zeroBytes(t.hist[i])
+		t.hist[i] = nil
+	}
 	if !t.active {
 		t.mu.Unlock()
 		return
 	}
 	t.active = false
 	rows := t.rows
-	_, _ = fmt.Fprintf(t.out, "\033[r\033[%d;1H\033[2K\033[%d;1H\033[2K\r\n", rows-1, rows)
+	_, _ = fmt.Fprintf(t.out, "\033[?1004l\033]0;\033\\\033[r\033[%d;1H\033[2K\033[%d;1H\033[2K\r\n", rows-1, rows)
 	orig := t.origState
 	inFd := t.inFd
 	winchCh := t.winchCh
@@ -680,6 +719,7 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 			if idx != 0 {
 				t.appendTabMsgLocked(0, time.Now().Unix(), "*", msg)
 			}
+			t.notifyIncomingLocked()
 			if t.active {
 				t.redrawBarsLocked()
 			}
@@ -736,6 +776,7 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 		idx := t.openDMTabLocked(p.id, label)
 		if idx >= 0 {
 			t.appendTabMsgLocked(idx, time.Now().Unix(), label, clean)
+			t.notifyIncomingLocked()
 		}
 
 	case innerDMClose:
@@ -851,6 +892,7 @@ func (t *ircTUI) HandleChanMsg(body []byte) {
 		disp = sanitizeDisplayText(rawNick, maxNickBytes)
 	}
 	t.appendTabMsgLocked(idx, time.Now().Unix(), disp, cleanText)
+	t.notifyIncomingLocked()
 }
 
 func (t *ircTUI) findPeerByRefLocked(ref string) *roomPeer {
@@ -1184,8 +1226,42 @@ func (t *ircTUI) SubmitLine(raw []byte) error {
 			t.mu.Unlock()
 			return nil
 
+		case "/notify":
+			t.mu.Lock()
+			if len(fields) < 2 {
+				modeStr := "auto (unfocused)"
+				switch t.notifyMode {
+				case notifyModeAlways:
+					modeStr = "always"
+				case notifyModeOff:
+					modeStr = "off"
+				}
+				t.mu.Unlock()
+				t.PrintSys("notify: " + modeStr + " — usage: /notify [auto|always|off]")
+				return nil
+			}
+			switch strings.ToLower(fields[1]) {
+			case "auto", "on":
+				t.notifyMode = notifyModeAuto
+				t.mu.Unlock()
+				t.PrintSys("notify set to auto (when unfocused)")
+			case "always":
+				t.notifyMode = notifyModeAlways
+				t.mu.Unlock()
+				t.PrintSys("notify set to always")
+			case "off":
+				t.notifyMode = notifyModeOff
+				t.clearFocusUnreadLocked()
+				t.mu.Unlock()
+				t.PrintSys("notify set to off")
+			default:
+				t.mu.Unlock()
+				t.PrintSys("usage: /notify [auto|always|off]")
+			}
+			return nil
+
 		case "/help":
-			t.PrintSys("commands: /join <#chan>, /part [#chan], /channels, /users, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab> | tabs: Tab, ^N, ^P")
+			t.PrintSys("commands: /join <#chan>, /part [#chan], /channels, /users, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down")
 			return nil
 
 		default:
@@ -1523,6 +1599,7 @@ func (t *ircTUI) appendHintBarLocked(b *bytes.Buffer) {
 		{"/verify", ""},
 		{"/dm", ""},
 		{"/accept", ""},
+		{"/notify", ""},
 		{"^C", " quit"},
 	}
 	fmt.Fprintf(b, "\033[%d;1H\033[2K", t.rows)
@@ -1590,15 +1667,240 @@ func (t *ircTUI) appendInputBarLocked(b *bytes.Buffer) {
 	if t.cols > promptCols+1 {
 		avail = t.cols - promptCols - 1
 	}
-	start := 0
-	if len(t.input) > avail {
-		start = len(t.input) - avail
+	if t.cursor < 0 {
+		t.cursor = 0
 	}
-	for start < len(t.input) && (t.input[start]&0xc0) == 0x80 {
-		start++
+	if t.cursor > len(t.input) {
+		t.cursor = len(t.input)
 	}
-	if start < len(t.input) {
-		b.Write(t.input[start:])
+	if t.viewStart < 0 {
+		t.viewStart = 0
+	}
+	if t.viewStart > t.cursor {
+		t.viewStart = t.cursor
+	}
+	for t.viewStart < len(t.input) && (t.input[t.viewStart]&0xc0) == 0x80 {
+		t.viewStart++
+	}
+	if t.viewStart > t.cursor {
+		t.viewStart = t.cursor
+	}
+	colsBefore := utf8RuneCountBytes(t.input[t.viewStart:t.cursor])
+	for colsBefore > avail && t.viewStart < t.cursor {
+		t.viewStart = nextUTF8Pos(t.input, t.viewStart)
+		colsBefore--
+	}
+	end := t.viewStart
+	shown := 0
+	for end < len(t.input) && shown < avail {
+		end = nextUTF8Pos(t.input, end)
+		shown++
+	}
+	if t.viewStart < end {
+		b.Write(t.input[t.viewStart:end])
+	}
+	curCol := promptCols + 1 + colsBefore
+	if curCol > t.cols {
+		curCol = t.cols
+	}
+	fmt.Fprintf(b, "\033[%d;%dH", t.rows-1, curCol)
+}
+
+func utf8RuneCountBytes(b []byte) int {
+	n := 0
+	for _, c := range b {
+		if (c & 0xc0) != 0x80 {
+			n++
+		}
+	}
+	return n
+}
+
+func prevUTF8Pos(b []byte, pos int) int {
+	if pos <= 0 {
+		return 0
+	}
+	if pos > len(b) {
+		pos = len(b)
+	}
+	pos--
+	for pos > 0 && (b[pos]&0xc0) == 0x80 {
+		pos--
+	}
+	return pos
+}
+
+func nextUTF8Pos(b []byte, pos int) int {
+	if pos >= len(b) {
+		return len(b)
+	}
+	pos++
+	for pos < len(b) && (b[pos]&0xc0) == 0x80 {
+		pos++
+	}
+	return pos
+}
+
+func prevWordPos(b []byte, pos int) int {
+	if pos > len(b) {
+		pos = len(b)
+	}
+	for pos > 0 && b[pos-1] == ' ' {
+		pos--
+	}
+	for pos > 0 && b[pos-1] != ' ' {
+		pos--
+	}
+	return pos
+}
+
+func nextWordPos(b []byte, pos int) int {
+	for pos < len(b) && b[pos] == ' ' {
+		pos++
+	}
+	for pos < len(b) && b[pos] != ' ' {
+		pos++
+	}
+	return pos
+}
+
+func (t *ircTUI) deleteRangeLocked(start, end int) {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(t.input) {
+		end = len(t.input)
+	}
+	if start >= end {
+		return
+	}
+	oldLen := len(t.input)
+	copy(t.input[start:], t.input[end:])
+	newLen := oldLen - (end - start)
+	zeroBytes(t.input[newLen:oldLen])
+	t.input = t.input[:newLen]
+	t.cursor = start
+}
+
+func (t *ircTUI) insertByteLocked(b byte) bool {
+	if len(t.input) >= relayRoomMaxMsg {
+		return false
+	}
+	if t.cursor > len(t.input) {
+		t.cursor = len(t.input)
+	}
+	t.input = append(t.input, 0)
+	copy(t.input[t.cursor+1:], t.input[t.cursor:len(t.input)-1])
+	t.input[t.cursor] = b
+	t.cursor++
+	return true
+}
+
+func (t *ircTUI) pushHistoryLocked(line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	if t.histCount > 0 {
+		lastIdx := (t.histHead + tuiHistMax - 1) % tuiHistMax
+		if bytes.Equal(t.hist[lastIdx], line) {
+			return
+		}
+	}
+	zeroBytes(t.hist[t.histHead])
+	t.hist[t.histHead] = append([]byte(nil), line...)
+	t.histHead = (t.histHead + 1) % tuiHistMax
+	if t.histCount < tuiHistMax {
+		t.histCount++
+	}
+}
+
+func (t *ircTUI) setInputLocked(src []byte) {
+	zeroBytes(t.input)
+	t.input = t.input[:0]
+	if len(src) > relayRoomMaxMsg {
+		src = src[:relayRoomMaxMsg]
+	}
+	t.input = append(t.input, src...)
+	t.cursor = len(t.input)
+	t.viewStart = 0
+}
+
+func (t *ircTUI) historyNavLocked(dir int) bool {
+	if t.histCount == 0 {
+		return false
+	}
+	if dir < 0 { // older (Up)
+		if t.histPos == -1 {
+			zeroBytes(t.histDraft)
+			t.histDraft = append([]byte(nil), t.input...)
+			t.histPos = 0
+		} else if t.histPos+1 < t.histCount {
+			t.histPos++
+		} else {
+			return false
+		}
+		idx := (t.histHead + tuiHistMax - 1 - t.histPos) % tuiHistMax
+		t.setInputLocked(t.hist[idx])
+		return true
+	}
+	// newer (Down)
+	if t.histPos == -1 {
+		return false
+	}
+	if t.histPos == 0 {
+		t.histPos = -1
+		t.setInputLocked(t.histDraft)
+		zeroBytes(t.histDraft)
+		t.histDraft = nil
+		return true
+	}
+	t.histPos--
+	idx := (t.histHead + tuiHistMax - 1 - t.histPos) % tuiHistMax
+	t.setInputLocked(t.hist[idx])
+	return true
+}
+
+func (t *ircTUI) clearFocusUnreadLocked() {
+	if t.unfocusedUnread == 0 {
+		return
+	}
+	t.unfocusedUnread = 0
+	if t.active {
+		_, _ = io.WriteString(t.out, "\033]0;secure-pq-chat\033\\")
+	}
+}
+
+func (t *ircTUI) notifyIncomingLocked() {
+	if !t.active || t.notifyMode == notifyModeOff {
+		return
+	}
+	unfocused := !t.focused
+	shouldAlert := t.notifyMode == notifyModeAlways || unfocused || (t.isAppleTerminal && !t.focusSeen)
+	if !shouldAlert {
+		return
+	}
+	var b bytes.Buffer
+	if unfocused {
+		if t.unfocusedUnread < 9999 {
+			t.unfocusedUnread++
+		}
+		fmt.Fprintf(&b, "\033]0;(%d) secure-pq-chat\033\\", t.unfocusedUnread)
+	}
+	now := time.Now()
+	if t.lastNotify.IsZero() || now.Sub(t.lastNotify) >= 2*time.Second {
+		t.lastNotify = now
+		b.WriteByte('\a')
+		// Privacy-safe static notification: never expose E2EE plaintext or peer nicks to OS notification logs.
+		if !t.inMux && !t.isAppleTerminal {
+			if t.isKitty {
+				b.WriteString("\033]99;i=1:d=0;New message in secure-pq-chat\033\\")
+			} else {
+				b.WriteString("\033]9;New message in secure-pq-chat\033\\")
+			}
+		}
+	}
+	if b.Len() > 0 {
+		_, _ = t.out.Write(b.Bytes())
 	}
 }
 
@@ -1743,94 +2045,327 @@ func (t *ircTUI) SetTransport(isP2P bool) {
 	t.mu.Unlock()
 }
 
+func (t *ircTUI) noteUserInputLocked() {
+	if !t.focused {
+		t.focused = true
+		t.clearFocusUnreadLocked()
+	}
+}
+
+func (t *ircTUI) dispatchCSILocked(final byte, dirty *bool) {
+	if t.escLen > len(t.escBuf) {
+		return
+	}
+	params := string(t.escBuf[:t.escLen])
+	if params == "" {
+		switch final {
+		case 'I':
+			t.focused = true
+			t.focusSeen = true
+			t.clearFocusUnreadLocked()
+			return
+		case 'O':
+			t.focused = false
+			t.focusSeen = true
+			return
+		}
+	}
+	t.noteUserInputLocked()
+	if params == "" {
+		switch final {
+		case 'D':
+			if next := prevUTF8Pos(t.input, t.cursor); next != t.cursor {
+				t.cursor = next
+				*dirty = true
+			}
+		case 'C':
+			if next := nextUTF8Pos(t.input, t.cursor); next != t.cursor {
+				t.cursor = next
+				*dirty = true
+			}
+		case 'A':
+			if t.historyNavLocked(-1) {
+				*dirty = true
+			}
+		case 'B':
+			if t.historyNavLocked(+1) {
+				*dirty = true
+			}
+		case 'H':
+			if t.cursor != 0 {
+				t.cursor = 0
+				*dirty = true
+			}
+		case 'F':
+			if t.cursor != len(t.input) {
+				t.cursor = len(t.input)
+				*dirty = true
+			}
+		case 'Z':
+			t.cycleTabLocked(-1)
+			*dirty = false
+		}
+		return
+	}
+
+	switch final {
+	case '~':
+		switch params {
+		case "1", "7":
+			if t.cursor != 0 {
+				t.cursor = 0
+				*dirty = true
+			}
+		case "4", "8":
+			if t.cursor != len(t.input) {
+				t.cursor = len(t.input)
+				*dirty = true
+			}
+		case "3":
+			if t.cursor < len(t.input) {
+				t.deleteRangeLocked(t.cursor, nextUTF8Pos(t.input, t.cursor))
+				*dirty = true
+			}
+		case "3;3", "3;5":
+			if t.cursor < len(t.input) {
+				t.deleteRangeLocked(t.cursor, nextWordPos(t.input, t.cursor))
+				*dirty = true
+			}
+		}
+	case 'D':
+		switch params {
+		case "1;3", "1;5", "3", "5":
+			if next := prevWordPos(t.input, t.cursor); next != t.cursor {
+				t.cursor = next
+				*dirty = true
+			}
+		case "1;9":
+			if t.cursor != 0 {
+				t.cursor = 0
+				*dirty = true
+			}
+		}
+	case 'C':
+		switch params {
+		case "1;3", "1;5", "3", "5":
+			if next := nextWordPos(t.input, t.cursor); next != t.cursor {
+				t.cursor = next
+				*dirty = true
+			}
+		case "1;9":
+			if t.cursor != len(t.input) {
+				t.cursor = len(t.input)
+				*dirty = true
+			}
+		}
+	case 'H':
+		if t.cursor != 0 {
+			t.cursor = 0
+			*dirty = true
+		}
+	case 'F':
+		if t.cursor != len(t.input) {
+			t.cursor = len(t.input)
+			*dirty = true
+		}
+	}
+}
+
+func (t *ircTUI) feedTTYLocked(data []byte) (lines [][]byte, stop bool, eof bool) {
+	dirty := false
+	for _, b := range data {
+		if t.escState == 1 {
+			switch b {
+			case '[':
+				t.escState = 2
+				t.escLen = 0
+			case 'O':
+				t.escState = 3
+			case 'b', 'B':
+				t.escState = 0
+				t.noteUserInputLocked()
+				if next := prevWordPos(t.input, t.cursor); next != t.cursor {
+					t.cursor = next
+					dirty = true
+				}
+			case 'f', 'F':
+				t.escState = 0
+				t.noteUserInputLocked()
+				if next := nextWordPos(t.input, t.cursor); next != t.cursor {
+					t.cursor = next
+					dirty = true
+				}
+			case 'd', 'D':
+				t.escState = 0
+				t.noteUserInputLocked()
+				if t.cursor < len(t.input) {
+					t.deleteRangeLocked(t.cursor, nextWordPos(t.input, t.cursor))
+					dirty = true
+				}
+			case 0x7f, 0x08:
+				t.escState = 0
+				t.noteUserInputLocked()
+				if start := prevWordPos(t.input, t.cursor); start < t.cursor {
+					t.deleteRangeLocked(start, t.cursor)
+					dirty = true
+				}
+			default:
+				t.escState = 0
+			}
+			continue
+		}
+		if t.escState == 2 {
+			if b >= 0x40 && b <= 0x7e {
+				t.escState = 0
+				t.dispatchCSILocked(b, &dirty)
+				t.escLen = 0
+			} else if b >= 0x20 && b <= 0x3f {
+				if t.escLen < len(t.escBuf) {
+					t.escBuf[t.escLen] = b
+					t.escLen++
+				} else {
+					t.escLen = len(t.escBuf) + 1
+				}
+			} else {
+				t.escState = 0
+				t.escLen = 0
+			}
+			continue
+		}
+		if t.escState == 3 {
+			t.escState = 0
+			t.noteUserInputLocked()
+			switch b {
+			case 'D':
+				if next := prevUTF8Pos(t.input, t.cursor); next != t.cursor {
+					t.cursor = next
+					dirty = true
+				}
+			case 'C':
+				if next := nextUTF8Pos(t.input, t.cursor); next != t.cursor {
+					t.cursor = next
+					dirty = true
+				}
+			case 'A':
+				if t.historyNavLocked(-1) {
+					dirty = true
+				}
+			case 'B':
+				if t.historyNavLocked(+1) {
+					dirty = true
+				}
+			case 'H':
+				if t.cursor != 0 {
+					t.cursor = 0
+					dirty = true
+				}
+			case 'F':
+				if t.cursor != len(t.input) {
+					t.cursor = len(t.input)
+					dirty = true
+				}
+			}
+			continue
+		}
+		if b == 0x1b {
+			t.escState = 1
+			continue
+		}
+		// Any direct user keystroke implies the terminal currently has focus.
+		t.noteUserInputLocked()
+		switch {
+		case b == 0x01: // Ctrl-A: Home
+			if t.cursor != 0 {
+				t.cursor = 0
+				dirty = true
+			}
+		case b == 0x02: // Ctrl-B: Left
+			if next := prevUTF8Pos(t.input, t.cursor); next != t.cursor {
+				t.cursor = next
+				dirty = true
+			}
+		case b == 0x03:
+			return lines, true, false
+		case b == 0x04: // Ctrl-D: EOF on empty line, otherwise Delete forward
+			if len(t.input) == 0 {
+				return lines, false, true
+			}
+			if t.cursor < len(t.input) {
+				t.deleteRangeLocked(t.cursor, nextUTF8Pos(t.input, t.cursor))
+				dirty = true
+			}
+		case b == 0x05: // Ctrl-E: End
+			if t.cursor != len(t.input) {
+				t.cursor = len(t.input)
+				dirty = true
+			}
+		case b == 0x06: // Ctrl-F: Right
+			if next := nextUTF8Pos(t.input, t.cursor); next != t.cursor {
+				t.cursor = next
+				dirty = true
+			}
+		case b == 0x09 || b == 0x0e:
+			t.cycleTabLocked(+1)
+			dirty = false
+		case b == 0x0b: // Ctrl-K: kill to end of line
+			if t.cursor < len(t.input) {
+				t.deleteRangeLocked(t.cursor, len(t.input))
+				dirty = true
+			}
+		case b == 0x10:
+			t.cycleTabLocked(-1)
+			dirty = false
+		case b == '\r' || b == '\n':
+			if len(t.input) > 0 {
+				cp := append([]byte(nil), t.input...)
+				t.pushHistoryLocked(cp)
+				zeroBytes(t.input)
+				t.input = t.input[:0]
+				t.cursor = 0
+				t.viewStart = 0
+				t.histPos = -1
+				zeroBytes(t.histDraft)
+				t.histDraft = nil
+				lines = append(lines, cp)
+				dirty = true
+			}
+		case b == 0x7f || b == 0x08: // Backspace before cursor
+			if t.cursor > 0 {
+				t.deleteRangeLocked(prevUTF8Pos(t.input, t.cursor), t.cursor)
+				dirty = true
+			}
+		case b == 0x15: // Ctrl-U: kill from start to cursor
+			if t.cursor > 0 {
+				t.deleteRangeLocked(0, t.cursor)
+				dirty = true
+			}
+		case b == 0x17: // Ctrl-W: delete word before cursor
+			if start := prevWordPos(t.input, t.cursor); start < t.cursor {
+				t.deleteRangeLocked(start, t.cursor)
+				dirty = true
+			}
+		case b == 0x0c:
+			t.fullRedrawLocked()
+			dirty = false
+		case b >= 0x20 && b != 0x7f:
+			if t.insertByteLocked(b) {
+				dirty = true
+			}
+		}
+	}
+	if dirty && t.active {
+		t.redrawInputLocked()
+	}
+	return lines, false, false
+}
+
 func (t *ircTUI) ReadInput(in io.Reader, onLine func([]byte) error) error {
 	var tmp [256]byte
 	for {
 		n, err := in.Read(tmp[:])
 		if n > 0 {
-			var lines [][]byte
 			t.mu.Lock()
-			dirty := false
-			for i := 0; i < n; i++ {
-				b := tmp[i]
-				if t.escState == 1 {
-					if b == '[' {
-						t.escState = 2
-					} else if b == 'O' {
-						t.escState = 3
-					} else {
-						t.escState = 0
-					}
-					continue
-				}
-				if t.escState == 2 {
-					if b >= 0x40 && b <= 0x7e {
-						t.escState = 0
-					}
-					continue
-				}
-				if t.escState == 3 {
-					t.escState = 0
-					continue
-				}
-				switch {
-				case b == 0x1b:
-					t.escState = 1
-				case b == 0x03:
-					t.mu.Unlock()
-					return errTUIInt
-				case b == 0x04:
-					if len(t.input) == 0 {
-						t.mu.Unlock()
-						return nil
-					}
-				case b == 0x09 || b == 0x0e:
-					t.cycleTabLocked(+1)
-					dirty = false
-				case b == 0x10:
-					t.cycleTabLocked(-1)
-					dirty = false
-				case b == '\r' || b == '\n':
-					if len(t.input) > 0 {
-						cp := append([]byte(nil), t.input...)
-						zeroBytes(t.input)
-						t.input = t.input[:0]
-						lines = append(lines, cp)
-						dirty = true
-					}
-				case b == 0x7f || b == 0x08:
-					for len(t.input) > 0 && (t.input[len(t.input)-1]&0xc0) == 0x80 {
-						t.input = t.input[:len(t.input)-1]
-					}
-					if len(t.input) > 0 {
-						t.input = t.input[:len(t.input)-1]
-					}
-					dirty = true
-				case b == 0x15:
-					zeroBytes(t.input)
-					t.input = t.input[:0]
-					dirty = true
-				case b == 0x17:
-					for len(t.input) > 0 && t.input[len(t.input)-1] == ' ' {
-						t.input = t.input[:len(t.input)-1]
-					}
-					for len(t.input) > 0 && t.input[len(t.input)-1] != ' ' {
-						t.input = t.input[:len(t.input)-1]
-					}
-					dirty = true
-				case b == 0x0c:
-					t.fullRedrawLocked()
-					dirty = false
-				case b >= 0x20 && b != 0x7f:
-					if len(t.input) < relayRoomMaxMsg {
-						t.input = append(t.input, b)
-						dirty = true
-					}
-				}
-			}
-			if dirty && t.active {
-				t.redrawInputLocked()
-			}
+			lines, stop, eof := t.feedTTYLocked(tmp[:n])
 			t.mu.Unlock()
 
 			for _, ln := range lines {
@@ -1839,6 +2374,12 @@ func (t *ircTUI) ReadInput(in io.Reader, onLine func([]byte) error) error {
 					return lerr
 				}
 				zeroBytes(ln)
+			}
+			if stop {
+				return errTUIInt
+			}
+			if eof {
+				return nil
 			}
 		}
 		if err != nil {
