@@ -20,12 +20,14 @@ func relayTLSBase() *tls.Config {
 }
 
 func newRelayTLSHost(now time.Time) (*tls.Config, [32]byte, error) {
-	cfg, pin, seed, _, err := newRelayTLSHostWithState(now)
+	cfg, pin, seed, _, err := newRelayTLSHostWithState(now, false)
 	zeroBytes(seed[:])
 	return cfg, pin, err
 }
 
-func newRelayTLSHostWithState(now time.Time) (*tls.Config, [32]byte, [32]byte, []byte, error) {
+// newRelayTLSHostWithState creates the pinned host leaf: valid for 7 days, or
+// with no expiration (RFC 5280 99991231235959Z) for a persistent room.
+func newRelayTLSHostWithState(now time.Time, persistent bool) (*tls.Config, [32]byte, [32]byte, []byte, error) {
 	var pin, seed [32]byte
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -38,7 +40,11 @@ func newRelayTLSHostWithState(now time.Time) (*tls.Config, [32]byte, [32]byte, [
 		zeroBytes(seed[:])
 		return nil, pin, seed, nil, errors.New("could not generate certificate serial")
 	}
-	leaf := &x509.Certificate{SerialNumber: serial, NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(7 * 24 * time.Hour),
+	notAfter := now.Add(7 * 24 * time.Hour)
+	if persistent {
+		notAfter = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+	}
+	leaf := &x509.Certificate{SerialNumber: serial, NotBefore: now.Add(-5 * time.Minute), NotAfter: notAfter,
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true}
 	der, e := x509.CreateCertificate(rand.Reader, leaf, leaf, pub, priv)
 	if e != nil {

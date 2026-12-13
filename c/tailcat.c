@@ -31,6 +31,7 @@
 #include <strings.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -615,6 +616,7 @@ typedef struct {
     const char *session_save_path;
     const char *identity_file;
     const char *trusted_peers;
+    const char *start_channel;
 } client_conn_cfg;
 
 static int client_dial_once(const client_conn_cfg *cfg, SSL_CTX *ctx,
@@ -772,7 +774,7 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
 
         if (offline) {
             if (!stdin_open) { rc = 0; break; }
-            if (time(NULL) >= (time_t)cfg->invite->expires) {
+            if (!(cfg->invite->flags & TC_INVITE_FLAG_PERSISTENT) && time(NULL) >= (time_t)cfg->invite->expires) {
                 tc_ui_print_sys_tab(ui, 0, "invite expired — disconnecting");
                 rc = 0;
                 break;
@@ -911,6 +913,7 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                                 }
                                 if (first_connect) {
                                     (void)tc_ui_join_channel(ui, "#general");
+                                    if (cfg->start_channel) (void)tc_ui_join_channel(ui, cfg->start_channel);
                                     if (ui->active) {
                                         char sh[8], msg[220];
                                         tc_format_peer_short(p, sh);
@@ -923,14 +926,14 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
                                                            "connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)",
                                                            nick, sh);
                                         }
-                                        tc_ui_print_sys_tab(ui, 0, msg);
+                                        tc_ui_print_sys(ui, msg);
                                     } else {
                                         fprintf(stderr, "invite host verified via DERP; hybrid TLS ready\n");
                                     }
                                     if (generated_room_key && ui->share_invite[0]) {
                                         char smsg[TC_RELAY_INVITE_WITH_KEY_CHARS + 32u];
                                         (void)snprintf(smsg, sizeof(smsg), "Share room invite: %s", ui->share_invite);
-                                        tc_ui_print_sys_tab(ui, 0, smsg);
+                                        tc_ui_print_sys(ui, smsg);
                                         OPENSSL_cleanse(smsg, sizeof(smsg));
                                     }
                                 }
@@ -1052,11 +1055,13 @@ static int run_client_session(const client_conn_cfg *cfg, SSL_CTX *ctx, const ch
 typedef struct {
     const char *map, *ca, *nick, *password_file, *invite_file, *identity_file, *trusted_peers;
     const char *session_file, *state_file;
+    char channel[TC_CHAN_NAME_MAX + 1u];
     uint16_t region;
     int relay_only;
     int p2p_lan;
     int no_save;
     int require_password;
+    int persistent;
     int set_map, set_ca, set_nick, set_identity, set_trusted, set_relay_only, set_p2p_lan;
 } cli_opts;
 
@@ -1345,6 +1350,7 @@ static int cli_opts_parse(cli_opts *o, int argc, char **argv, int host) {
         if (strcmp(a, "--p2p-lan") == 0) { o->p2p_lan = 1; o->set_p2p_lan = 1; continue; }
         if (strcmp(a, "--no-save") == 0) { o->no_save = 1; continue; }
         if (host && strcmp(a, "--require-password") == 0) { o->require_password = 1; continue; }
+        if (host && strcmp(a, "--persistent") == 0) { o->persistent = 1; continue; }
         if (i + 1 >= argc) return -1;
         const char *v = argv[++i];
         if (strcmp(a, "--relay-map") == 0) { o->map = v; o->set_map = 1; }
@@ -1357,6 +1363,13 @@ static int cli_opts_parse(cli_opts *o, int argc, char **argv, int host) {
         else if (!host && strcmp(a, "--identity-file") == 0) { o->identity_file = v; o->set_identity = 1; }
         else if (!host && strcmp(a, "--trusted-peers") == 0) { o->trusted_peers = v; o->set_trusted = 1; }
         else if (!host && strcmp(a, "--session-file") == 0) o->session_file = v;
+        else if (!host && strcmp(a, "--channel") == 0) {
+            int n = snprintf(o->channel, sizeof(o->channel), "#%s", v[0] == '#' ? v + 1 : v);
+            if (n < 0 || (size_t)n >= sizeof(o->channel) || !tc_valid_channel_name(o->channel, (size_t)n)) {
+                fprintf(stderr, "invalid --channel (use #name, 2-32 chars [a-z0-9._-])\n");
+                return -1;
+            }
+        }
         else return -1;
     }
     if (!host && o->nick && !tc_valid_nick(o->nick, strlen(o->nick))) return -1;
@@ -1395,6 +1408,10 @@ static int run_relay_cli(int argc, char **argv, int host) {
     cli_opts o;
     if (cli_opts_parse(&o, argc, argv, host) != 0) {
         fprintf(stderr, "invalid options\n");
+        return 2;
+    }
+    if (o.persistent && (!o.state_file || !*o.state_file || o.no_save)) {
+        fprintf(stderr, "--persistent requires --state-file and cannot be combined with --no-save\n");
         return 2;
     }
 
@@ -1465,9 +1482,20 @@ static int run_relay_cli(int argc, char **argv, int host) {
                                                  entries, TC_MAX_SAVED_SESSIONS);
                 }
             }
+            if (o.persistent && (ecount == 0 || !entries[0].state.persistent)) {
+                /* Never replace an unusable persistent identity with a new invite. */
+                struct stat st;
+                if (!entries || ecount > 0 || lstat(state_path, &st) == 0 || errno != ENOENT) {
+                    fprintf(stderr, ecount > 0 ? "--state-file holds an expiring room; use a new path for --persistent\n"
+                                               : "cannot resume persistent room from existing --state-file\n");
+                    if (ecount > 0) tc_saved_host_entry_clear(&entries[0]);
+                    free(entries);
+                    goto finish;
+                }
+            }
             if (entries && ecount > 0) {
                 int picked = 0;
-                if (is_tty) {
+                if (is_tty && !o.persistent) {
                     char (*lines)[192] = calloc(ecount, sizeof(*lines));
                     if (lines) {
                         for (size_t i = 0; i < ecount; i++)
@@ -1494,7 +1522,12 @@ static int run_relay_cli(int argc, char **argv, int host) {
                     }
                     SSL_CTX *lctx = tc_relay_tls_host_load(saved->tls_ed25519_seed, saved->tls_cert_der,
                                                            saved->tls_cert_der_len, invite.host_cert_pin);
-                    if (!lctx) {
+                    if (!lctx && o.persistent) {
+                        fprintf(stderr, "cannot resume persistent room: invalid saved host TLS state\n");
+                        for (size_t i = 0; i < TC_MAX_SAVED_SESSIONS; i++) tc_saved_host_entry_clear(&entries[i]);
+                        free(entries);
+                        goto finish;
+                    } else if (!lctx) {
                         fprintf(stderr, "warning: could not resume saved host TLS state; starting new room\n");
                     } else {
                         invite.region = saved->region;
@@ -1502,9 +1535,10 @@ static int run_relay_cli(int argc, char **argv, int host) {
                         memcpy(invite.admission_secret, saved->admission_secret, 32u);
                         memcpy(derp_priv, saved->derp_priv, 32u);
                         if (saved->require_password) {
-                            invite.flags = TC_INVITE_FLAG_PASSWORD;
+                            invite.flags |= TC_INVITE_FLAG_PASSWORD;
                             host_require_password = 1;
                         }
+                        if (saved->persistent) invite.flags |= TC_INVITE_FLAG_PERSISTENT;
                         ctx = lctx;
                         if (!o.set_map && saved->relay_map[0]) (void)snprintf(map_buf, sizeof(map_buf), "%s", saved->relay_map);
                         if (!o.set_ca && saved->relay_ca[0]) (void)snprintf(ca_buf, sizeof(ca_buf), "%s", saved->relay_ca);
@@ -1516,8 +1550,8 @@ static int run_relay_cli(int argc, char **argv, int host) {
                         resumed = 1;
                         char tag[9], exp_str[32];
                         tc_room_tag_from_pin(invite.host_cert_pin, tag);
-                        tc_format_expiry_remaining(invite.expires, (uint64_t)now, exp_str, sizeof(exp_str));
-                        fprintf(stderr, "resuming saved host session (room %s, region %u, expires in %s)\n",
+                        tc_format_expiry(invite.expires, (uint64_t)now, exp_str, sizeof(exp_str));
+                        fprintf(stderr, "resuming saved host session (room %s, region %u, %s)\n",
                                 tag, (unsigned)invite.region, exp_str);
                     }
                 }
@@ -1530,13 +1564,14 @@ static int run_relay_cli(int argc, char **argv, int host) {
         if (!resumed) {
             host_require_password = (o.require_password || o.password_file != NULL) ? 1 : 0;
             invite.region = o.region;
-            invite.expires = (uint64_t)now + 7u * 24u * 60u * 60u;
+            invite.expires = o.persistent ? 0u : (uint64_t)now + 7u * 24u * 60u * 60u;
             invite.flags = host_require_password ? TC_INVITE_FLAG_PASSWORD : 0u;
+            if (o.persistent) invite.flags |= TC_INVITE_FLAG_PERSISTENT;
             randombytes_buf(invite.admission_secret, sizeof(invite.admission_secret));
             randombytes_buf(derp_priv, sizeof(derp_priv));
             tc_saved_host_state *hs = calloc(1, sizeof(*hs));
             if (!hs) goto finish;
-            ctx = tc_relay_tls_host_ex(invite.host_cert_pin, hs->tls_ed25519_seed,
+            ctx = tc_relay_tls_host_ex(o.persistent, invite.host_cert_pin, hs->tls_ed25519_seed,
                                        hs->tls_cert_der, sizeof(hs->tls_cert_der), &hs->tls_cert_der_len);
             if (!state_path[0] && host_sessions_dir[0]) {
                 (void)tc_session_file_path_in_dir(host_sessions_dir, invite.host_cert_pin, state_path, sizeof(state_path));
@@ -1544,6 +1579,7 @@ static int run_relay_cli(int argc, char **argv, int host) {
             if (ctx && state_path[0]) {
                 hs->region = invite.region;
                 hs->expires = invite.expires;
+                hs->persistent = o.persistent;
                 memcpy(hs->admission_secret, invite.admission_secret, 32u);
                 memcpy(hs->derp_priv, derp_priv, 32u);
                 (void)snprintf(hs->relay_map, sizeof(hs->relay_map), "%s", map_buf);
@@ -1558,6 +1594,8 @@ static int run_relay_cli(int argc, char **argv, int host) {
                 free(hs);
             }
         }
+        if ((invite.flags & TC_INVITE_FLAG_PERSISTENT) && !host_require_password)
+            fprintf(stderr, "warning: persistent room without a password - anyone who obtains this invite can join until you replace the room\n");
     } else {
         if (!o.no_save) {
             if (o.session_file) (void)snprintf(session_path, sizeof(session_path), "%s", o.session_file);
@@ -1732,7 +1770,7 @@ static int run_relay_cli(int argc, char **argv, int host) {
         int printed_invite = 0;
         int64_t backoff_ms = 500;
         while (!g_stop) {
-            if (time(NULL) >= (time_t)invite.expires) {
+            if (!(invite.flags & TC_INVITE_FLAG_PERSISTENT) && time(NULL) >= (time_t)invite.expires) {
                 fprintf(stderr, "host invite expired; shutting down\n");
                 rc = 0;
                 break;
@@ -1748,10 +1786,14 @@ static int run_relay_cli(int argc, char **argv, int host) {
                             fprintf(stderr, "DERP relay region %u at %s\n", (unsigned)invite.region, ep.host);
                             if (tc_invite_encode(&invite, (uint64_t)time(NULL), token) != 0) goto finish;
                             if (pending_host_state && state_path[0]) {
-                                (void)tc_save_host_state(state_path, pending_host_state);
+                                int save_rc = tc_save_host_state(state_path, pending_host_state);
                                 tc_saved_host_state_clear(pending_host_state);
                                 free(pending_host_state);
                                 pending_host_state = NULL;
+                                if (save_rc != 0 && o.persistent) {
+                                    fprintf(stderr, "could not save persistent --state-file\n");
+                                    goto finish;
+                                }
                             }
                             puts(token); fflush(stdout);
                             OPENSSL_cleanse(token, sizeof(token));
@@ -1796,6 +1838,7 @@ static int run_relay_cli(int argc, char **argv, int host) {
         ccfg.session_save_path = (!o.no_save && session_path[0]) ? session_path : NULL;
         ccfg.identity_file = id_buf[0] ? id_buf : NULL;
         ccfg.trusted_peers = tp_buf[0] ? tp_buf : NULL;
+        ccfg.start_channel = o.channel[0] ? o.channel : NULL;
         rc = run_client_session(&ccfg, ctx, nick_buf, join_pw, join_len, &local_id, &trusted,
                                 has_room_key ? room_key : NULL, bare_invite, generated_room_key);
         ctx = NULL;
@@ -1850,8 +1893,8 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "join") == 0) return run_relay_cli(argc, argv, 0);
 
     fprintf(stderr, "Usage:\n"
-                    "  secure-pq-chat-c host [--require-password] [--password-file path] [--region id] [--state-file path] [--no-save] [--relay-only] [--p2p-lan]\n"
-                    "  secure-pq-chat-c join --nick <name> [--invite-file path] [--password-file path] [--session-file path] [--no-save] [--identity-file path] [--trusted-peers path] [--relay-only] [--p2p-lan]\n"
+                    "  secure-pq-chat-c host [--require-password] [--password-file path] [--region id] [--state-file path] [--persistent] [--no-save] [--relay-only] [--p2p-lan]\n"
+                    "  secure-pq-chat-c join --nick <name> [--channel name] [--invite-file path] [--password-file path] [--session-file path] [--no-save] [--identity-file path] [--trusted-peers path] [--relay-only] [--p2p-lan]\n"
                     "  secure-pq-chat-c keygen-id <path>\n");
     return 2;
 }

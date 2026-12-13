@@ -645,6 +645,101 @@ with tempfile.TemporaryDirectory(prefix="tc4-interop.") as td:
                     p.kill()
                     p.wait(timeout=5)
 
+        # 8. Persistent room: same never-expiring invite across cross-impl restarts, and fail-closed state handling
+        ps_state = d / "persistent.state"
+        ps_args = ["host", "--persistent", "--state-file", str(ps_state), *common]
+        ps_sess = d / "persistent_cli.session"
+        ps_host = subprocess.Popen([host_bin, *ps_args], cwd=host_cwd, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ps_resumed = ps_a = ps_b = None
+        try:
+            ps_inv = ready_line(ps_host)
+            raw = base64.urlsafe_b64decode(ps_inv[4:])
+            assert raw[1] == 0x02 and raw[4:12] == bytes(8), "persistent invite must set flag 0x02 and zero expiry"
+            assert stat.S_IMODE(ps_state.stat().st_mode) == 0o600
+            fields = dict(ln.split("=", 1) for ln in ps_state.read_text().splitlines())
+            assert fields["persistent"] == "1" and fields["expires"] == "0"
+            end = subprocess.run([openssl, "x509", "-inform", "DER", "-noout", "-enddate"], check=True,
+                                 input=bytes.fromhex(fields["tls_cert_der"]), capture_output=True, timeout=10).stdout
+            assert b"Dec 31 23:59:59 9999 GMT" in end, end
+
+            ps_tok = d / "invite_persistent"
+            ps_tok.write_bytes(ps_inv + b"#" + rk_b64 + b"\n")
+            ps_a = subprocess.Popen(
+                [join_bin, "join", "--nick", "psa", "--channel", "agent", "--invite-file", str(ps_tok), "--session-file", str(ps_sess), *common],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            bufs8 = {}
+            # Session file is written only after successful authentication.
+            wait_for_conditions([ps_a], [(ps_a, lambda b: ps_sess.exists())], bufs8, timeout=15)
+            ps_host.terminate()
+            _, ps_err = ps_host.communicate(timeout=10)
+            ps_host = None
+            assert b"persistent room without a password" in ps_err, ps_err
+            wait_for_conditions([ps_a], [(ps_a, lambda b: b"disconnected from host" in b)], bufs8, timeout=15)
+
+            ps_resumed = subprocess.Popen([join_bin, *ps_args], cwd=host_cwd, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert ready_line(ps_resumed) == ps_inv, "persistent invite changed across restart"
+            ps_b = subprocess.Popen(
+                [host_bin, "join", "--session-file", str(ps_sess), "--nick", "psb", "--channel", "#Agent"],
+                cwd=cli_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            wait_for_conditions(
+                [ps_a, ps_b],
+                [(ps_a, lambda b: b"reconnected as psa" in b and b"is psb [ROOM MEMBER]" in b),
+                 (ps_b, lambda b: b"is psa [ROOM MEMBER]" in b)],
+                bufs8, timeout=20
+            )
+            # --channel: both start in #agent without /join (surviving reconnect), with #general still open.
+            time.sleep(0.35)
+            ps_b.stdin.write(b"START_CHANNEL_MSG\n/general\nSTILL_IN_GENERAL_MSG\n")
+            ps_b.stdin.flush()
+            ps_a.stdin.write(b"START_CHANNEL_REPLY\n")
+            ps_a.stdin.flush()
+            wait_for_conditions(
+                [ps_a, ps_b],
+                [(ps_a, lambda b: b"[#agent] psb: START_CHANNEL_MSG" in b and b"[#general] psb: STILL_IN_GENERAL_MSG" in b),
+                 (ps_b, lambda b: b"[#agent] psa: START_CHANNEL_REPLY" in b)],
+                bufs8, timeout=15
+            )
+            for p in (ps_a, ps_b):
+                p.stdin.close()
+            for p in (ps_a, ps_b):
+                p.wait(timeout=10)
+        finally:
+            for p in (ps_host, ps_resumed, ps_a, ps_b):
+                if p and p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+
+        good_state = ps_state.read_bytes()
+        bad_states = {
+            "corrupt": (b"v=1\ngarbage\n", 0o600),
+            "empty": (b"", 0o600),
+            "insecure": (good_state, 0o644),
+            "expiring": (nopw_state.read_bytes(), 0o600),
+            "badcert": (good_state.replace(b"tls_cert_der=30", b"tls_cert_der=31"), 0o600),
+        }
+        for host_impl in (host_bin, join_bin):
+            def refused(*extra):
+                r = subprocess.run([host_impl, "host", "--persistent", *extra, *common], cwd=host_cwd,
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                assert r.returncode != 0 and b"tc4." not in r.stdout, (host_impl, extra, r)
+            for name, (data, mode) in bad_states.items():
+                bad = d / f"bad_{name}.state"
+                bad.write_bytes(data)
+                bad.chmod(mode)
+                refused("--state-file", str(bad))
+                assert bad.read_bytes() == data, f"{name} state file was replaced"
+            refused()
+            refused("--state-file", str(d / "unused.state"), "--no-save")
+            refused("--state-file", str(pw / "unwritable.state"))
+            for name in ("", "#", "##x", "has space", "a" * 32, "bad\x1b[m"):
+                r = subprocess.run([host_impl, "join", "--nick", "x", "--channel", name, "--invite-file", str(ps_tok), *common],
+                                   cwd=cli_cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                assert r.returncode != 0 and b"invalid --channel" in r.stderr, (host_impl, name, r)
+
         # Terminate host and inspect host stderr to verify blind-host & zero-IP-logging invariants.
         host.terminate()
         _, host_err = host.communicate(timeout=10)
@@ -662,7 +757,7 @@ with tempfile.TemporaryDirectory(prefix="tc4-interop.") as td:
         assert not list(cli_cwd.iterdir()), f"client created files: {list(cli_cwd.iterdir())}"
 
         print(f"v4 interop matrix ({pathlib.Path(host_bin).name} host <-> {pathlib.Path(join_bin).name} client) PASSED: "
-              "tc4 invite, room-key 20+1 peer scaling, fail-closed wrong-key/downgrade, host/client auto-reconnect & saved sessions, "
+              "tc4 invite, room-key 20+1 peer scaling, fail-closed wrong-key/downgrade, host/client auto-reconnect & saved sessions, persistent invites, startup channel, "
               "P2P-by-default, hard verification gate, separate DM consent, E2EE multi-party channels, preverified identities, blind host, zero disk history.")
     finally:
         if host and host.poll() is None:

@@ -23,7 +23,7 @@ static SSL_CTX *new_ctx(int server){
     return ctx;
 }
 
-SSL_CTX *tc_relay_tls_host_ex(uint8_t pin[32], uint8_t ed_seed_out[32],
+SSL_CTX *tc_relay_tls_host_ex(int persistent, uint8_t pin[32], uint8_t ed_seed_out[32],
                               uint8_t *cert_der_out, size_t cert_der_cap, size_t *cert_der_len_out){
     if(!pin)return NULL;
     memset(pin,0,32);
@@ -44,7 +44,8 @@ SSL_CTX *tc_relay_tls_host_ex(uint8_t pin[32], uint8_t ed_seed_out[32],
       BN_to_ASN1_INTEGER(serial,X509_get_serialNumber(cert))&&
       X509_set_version(cert,2)==1&&X509_set_pubkey(cert,key)==1&&
       X509_gmtime_adj(X509_getm_notBefore(cert),-300)!=NULL&&
-      X509_gmtime_adj(X509_getm_notAfter(cert),7L*24L*60L*60L)!=NULL;
+      (persistent?ASN1_TIME_set_string(X509_getm_notAfter(cert),"99991231235959Z")==1:
+                  X509_gmtime_adj(X509_getm_notAfter(cert),7L*24L*60L*60L)!=NULL);
     if(ok){
         X509_NAME *name=X509_NAME_new();
         ok=name&&X509_NAME_add_entry_by_txt(name,"CN",MBSTRING_ASC,
@@ -79,7 +80,7 @@ SSL_CTX *tc_relay_tls_host_ex(uint8_t pin[32], uint8_t ed_seed_out[32],
 }
 
 SSL_CTX *tc_relay_tls_host(uint8_t pin[32]){
-    return tc_relay_tls_host_ex(pin,NULL,NULL,0,NULL);
+    return tc_relay_tls_host_ex(0,pin,NULL,NULL,0,NULL);
 }
 
 SSL_CTX *tc_relay_tls_host_load(const uint8_t ed_seed[32],

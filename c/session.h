@@ -24,7 +24,8 @@ typedef struct {
 
 typedef struct {
     uint16_t region;
-    uint64_t expires;
+    uint64_t expires; /* 0 when persistent */
+    int persistent;
     uint8_t admission_secret[32];
     uint8_t derp_priv[32];
     uint8_t tls_ed25519_seed[32];
@@ -56,7 +57,7 @@ int tc_default_session_path(const char *filename, char *out, size_t out_cap);
 void tc_room_tag_from_pin(const uint8_t pin[32], char out[9]);
 int tc_session_file_path_in_dir(const char *dir, const uint8_t pin[32], char *out, size_t out_cap);
 void tc_delete_private_file(const char *path);
-void tc_format_expiry_remaining(uint64_t expires, uint64_t now, char *out, size_t out_cap);
+void tc_format_expiry(uint64_t expires, uint64_t now, char *out, size_t out_cap);
 
 int tc_save_client_session(const char *path, const tc_saved_client_session *s);
 int tc_load_client_session(const char *path, uint64_t now,

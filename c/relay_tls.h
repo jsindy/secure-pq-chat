@@ -4,7 +4,8 @@
 #include <stdint.h>
 #include <openssl/ssl.h>
 SSL_CTX *tc_relay_tls_host(uint8_t pin[32]);
-SSL_CTX *tc_relay_tls_host_ex(uint8_t pin[32], uint8_t ed_seed_out[32],
+/* Leaf is valid for 7 days, or never expires (RFC 5280 99991231235959Z) if persistent. */
+SSL_CTX *tc_relay_tls_host_ex(int persistent, uint8_t pin[32], uint8_t ed_seed_out[32],
                               uint8_t *cert_der_out, size_t cert_der_cap, size_t *cert_der_len_out);
 SSL_CTX *tc_relay_tls_host_load(const uint8_t ed_seed[32],
                                 const uint8_t *cert_der, size_t cert_der_len,

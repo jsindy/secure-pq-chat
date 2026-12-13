@@ -240,7 +240,8 @@ static void admit_host_syn(tc_relay_mux *m, const uint8_t peer[32], uint64_t cid
     int idx = -1, sv[2], blocked; time_t now_s = time(NULL);
     tc_relay_stream tmp; tc_relay_stream_config cfg; synack_probe probe;
     if (len != TC_RELAY_STREAM_MIN_PACKET || pkt[4] != TC_RELAY_PKT_SYN) return;
-    if (now_s < 0 || (uint64_t)now_s >= m->invite.expires || is_tomb(m, peer, cid)) return;
+    if (now_s < 0 || is_tomb(m, peer, cid) ||
+        !tc_invite_expiry_valid(m->invite.expires, (m->invite.flags & TC_INVITE_FLAG_PERSISTENT) != 0, (uint64_t)now_s)) return;
     for (int i = 0; i < MUX_SLOTS; i++) {
         if (m->slots[i].used && sodium_memcmp(m->slots[i].stream.peer_pubkey, peer, 32) == 0) return;
         if (!m->slots[i].used && idx < 0) idx = i;
@@ -429,7 +430,8 @@ int tc_relay_mux_start(tc_relay_mux **out, tc_derp *connected, const tc_relay_in
     if (!out || !connected || !invite || sodium_init() < 0) return -1;
     if (tc_derp_key(connected, key) != 0 || tc_derp_pollfd(connected) < 0) goto fail;
     time_t now = time(NULL);
-    if (now < 0 || (uint64_t)now >= invite->expires || !invite->region ||
+    if (now < 0 || !invite->region ||
+        !tc_invite_expiry_valid(invite->expires, (invite->flags & TC_INVITE_FLAG_PERSISTENT) != 0, (uint64_t)now) ||
         sodium_is_zero(invite->host_key, 32) || sodium_is_zero(invite->admission_secret, 32) ||
         sodium_is_zero(invite->host_cert_pin, 32)) goto fail;
     if ((sodium_memcmp(key, invite->host_key, 32) == 0) != (host != 0)) goto fail;

@@ -51,7 +51,8 @@ func (s *savedClientSession) Clear() {
 // restarted host can resume the exact same tc4. invite without saving the password.
 type savedHostState struct {
 	Region          uint16
-	Expires         uint64
+	Expires         uint64 // 0 when Persistent
+	Persistent      bool
 	AdmissionSecret [32]byte
 	DERPPriv        [32]byte
 	TLSEd25519Seed  [32]byte
@@ -209,7 +210,10 @@ func validSingleLine(s string) bool {
 	return !strings.ContainsAny(s, "\r\n\x00")
 }
 
-func formatExpiryRemaining(expires uint64, now time.Time) string {
+func formatExpiry(expires uint64, now time.Time) string {
+	if expires == 0 {
+		return "never expires"
+	}
 	n := now.Unix()
 	if n <= 0 || expires <= uint64(n) {
 		return "expired"
@@ -219,12 +223,12 @@ func formatExpiryRemaining(expires uint64, now time.Time) string {
 	hours := (rem % 86400) / 3600
 	mins := (rem % 3600) / 60
 	if days > 0 {
-		return fmt.Sprintf("%dd %dh", days, hours)
+		return fmt.Sprintf("expires in %dd %dh", days, hours)
 	}
 	if hours > 0 {
-		return fmt.Sprintf("%dh %dm", hours, mins)
+		return fmt.Sprintf("expires in %dh %dm", hours, mins)
 	}
-	return fmt.Sprintf("%dm", max(mins, 1))
+	return fmt.Sprintf("expires in %dm", max(mins, 1))
 }
 
 func saveClientSessionFile(path string, s *savedClientSession) error {
@@ -338,7 +342,7 @@ func saveHostStateFile(path string, h *savedHostState) error {
 	var buf bytes.Buffer
 	buf.Grow(512 + len(certHex) + len(h.RelayMap) + len(h.RelayCA))
 	defer func() { zeroBytes(buf.Bytes()) }()
-	fmt.Fprintf(&buf, "v=1\nregion=%d\nexpires=%d\nadmission_secret=", h.Region, h.Expires)
+	fmt.Fprintf(&buf, "v=1\nregion=%d\nexpires=%d\npersistent=%d\nadmission_secret=", h.Region, h.Expires, boolToInt(h.Persistent))
 	buf.Write(admHex[:])
 	buf.WriteString("\nderp_priv=")
 	buf.Write(derpHex[:])
@@ -381,6 +385,8 @@ func loadHostStateFile(path string, now time.Time) (*savedHostState, error) {
 			if n, perr := strconv.ParseUint(string(vb), 10, 64); perr == nil {
 				h.Expires = n
 			}
+		case "persistent":
+			h.Persistent = bytes.Equal(vb, []byte("1"))
 		case "admission_secret":
 			if len(vb) == 64 {
 				if dn, herr := hex.Decode(h.AdmissionSecret[:], vb); herr != nil || dn != 32 {
@@ -428,9 +434,7 @@ func loadHostStateFile(path string, now time.Time) (*savedHostState, error) {
 		}
 	}
 	var zero [32]byte
-	n := now.Unix()
-	if !verOK || n <= 0 || h.Region == 0 || h.Expires <= uint64(n) ||
-		h.Expires-uint64(n) > relayInviteMaxFuture ||
+	if !verOK || h.Region == 0 || !validRelayExpiry(h.Expires, h.Persistent, now) ||
 		subtle.ConstantTimeCompare(h.AdmissionSecret[:], zero[:]) == 1 ||
 		subtle.ConstantTimeCompare(h.DERPPriv[:], zero[:]) == 1 ||
 		subtle.ConstantTimeCompare(h.TLSEd25519Seed[:], zero[:]) == 1 ||
@@ -561,9 +565,9 @@ func formatClientSessionLine(e *savedClientEntry, now time.Time) string {
 	if e.Inv.RequirePassword() {
 		mode += ", password"
 	}
-	return fmt.Sprintf("room %s | nick=%s | region=%d | %s | expires in %s",
+	return fmt.Sprintf("room %s | nick=%s | region=%d | %s | %s",
 		roomTagFromPin(e.Inv.HostCertPin), e.Session.Nick, e.Inv.Region, mode,
-		formatExpiryRemaining(e.Inv.Expires, now))
+		formatExpiry(e.Inv.Expires, now))
 }
 
 func formatHostSessionLine(e *savedHostEntry, now time.Time) string {
@@ -571,9 +575,9 @@ func formatHostSessionLine(e *savedHostEntry, now time.Time) string {
 	if e.State.RequirePassword {
 		pwStr = "password"
 	}
-	return fmt.Sprintf("room %s | region=%d | %s | expires in %s",
+	return fmt.Sprintf("room %s | region=%d | %s | %s",
 		roomTagFromPin(e.Pin), e.State.Region, pwStr,
-		formatExpiryRemaining(e.State.Expires, now))
+		formatExpiry(e.State.Expires, now))
 }
 
 // promptSavedSessionPicker displays 1..N saved sessions and lets the user pick

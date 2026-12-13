@@ -4,11 +4,16 @@
 #include <string.h>
 
 #define B64_VARIANT sodium_base64_VARIANT_URLSAFE_NO_PADDING
-#define MAX_FUTURE UINT64_C(605100)
+#define KNOWN_FLAGS (TC_INVITE_FLAG_PASSWORD | TC_INVITE_FLAG_PERSISTENT)
+
+int tc_invite_expiry_valid(uint64_t expires, int persistent, uint64_t now) {
+    if (persistent) return expires == 0;
+    return now > 0 && expires > now && expires - now <= TC_RELAY_INVITE_MAX_FUTURE;
+}
 
 static int valid(const tc_relay_invite *i, uint64_t now) {
-    return now > 0 && (i->flags & (uint8_t)~TC_INVITE_FLAG_PASSWORD) == 0 &&
-        i->region && i->expires > now && i->expires - now <= MAX_FUTURE &&
+    return (i->flags & (uint8_t)~KNOWN_FLAGS) == 0 && i->region &&
+        tc_invite_expiry_valid(i->expires, (i->flags & TC_INVITE_FLAG_PERSISTENT) != 0, now) &&
         !sodium_is_zero(i->host_key,32) && !sodium_is_zero(i->host_cert_pin,32) &&
         !sodium_is_zero(i->admission_secret,32);
 }
@@ -34,7 +39,7 @@ int tc_invite_parse(const char *s, uint64_t now, tc_relay_invite *out) {
     const char *end=NULL;
     int ok=sodium_base642bin(b,sizeof b,s+4,144,NULL,&n,&end,B64_VARIANT)==0 &&
            n==sizeof b && end==s+TC_RELAY_INVITE_CHARS && b[0]==4 &&
-           (b[1] & (uint8_t)~TC_INVITE_FLAG_PASSWORD) == 0;
+           (b[1] & (uint8_t)~KNOWN_FLAGS) == 0;
     if (ok) {
         out->flags=b[1];
         out->region=(uint16_t)(((uint16_t)b[2]<<8)|b[3]);

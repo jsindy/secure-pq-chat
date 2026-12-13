@@ -698,6 +698,7 @@ func runRelayRoomClientWithP2P(
 	roomKey *[relayRoomKeyBytes]byte,
 	bareInvite []byte,
 	generatedRoomKey bool,
+	startChannel string,
 	onAuthed func(),
 	in io.Reader,
 	out io.Writer,
@@ -794,16 +795,21 @@ func runRelayRoomClientWithP2P(
 	if err := ui.JoinChannel("#general"); err != nil {
 		return err
 	}
+	if startChannel != "" {
+		if err := ui.JoinChannel(startChannel); err != nil {
+			return err
+		}
+	}
 	if ui.IsTTY() {
 		if roomKey != nil {
-			ui.PrintSysTab(0, fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE [room-key mode] (type /invite or /help)", nick, formatPeerIDShort(myPeerID)))
+			ui.PrintSys(fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE [room-key mode] (type /invite or /help)", nick, formatPeerIDShort(myPeerID)))
 		} else {
-			ui.PrintSysTab(0, fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)", nick, formatPeerIDShort(myPeerID)))
+			ui.PrintSys(fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)", nick, formatPeerIDShort(myPeerID)))
 		}
 	}
 	if generatedRoomKey {
 		if share := ui.ShareInvite(); share != "" {
-			ui.PrintSysTab(0, "Share room invite: "+share)
+			ui.PrintSys("Share room invite: " + share)
 		}
 	}
 

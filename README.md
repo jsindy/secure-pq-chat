@@ -8,7 +8,7 @@ Originally forked from [tailscale/tailcat](https://github.com/tailscale/tailcat)
 
 - **Blind Headless Host**: The room host enforces join passwords and routes opaque `peer_id` / `chan_id` frames without ever seeing user nicknames, channel names, channel message plaintext, or DM content. Neither host nor clients ever write chat history to disk.
 - **Double-Layer Post-Quantum Confidentiality**:
-  - **Outer transport**: Mandatory TLS 1.3 (`X25519MLKEM768`) with pinned ephemeral Ed25519 host leaf certificates (`tc4.` invites).
+  - **Outer transport**: Mandatory TLS 1.3 (`X25519MLKEM768`) with pinned Ed25519 host leaf certificates (`tc4.` invites; ephemeral by default).
   - **Inner E2EE**: Signed `X25519 + ML-KEM-768` pairwise channels and ratcheted **AES-256-GCM** Sender Keys for open IRC-style multi-party channels (`/join #chan`) and direct messages (`/dm`), with fixed-bucket padding and automatic Sender Key rotation on member leave.
 - **Zero-File Room-Key Mode & 32-Peer Scaling**: Up to **32 concurrent peers** can join a room with **zero files passed around** and **zero manual `/verify` commands** for channels (including late joiners). Peer 1 generates a local 32-byte room key (`tc4.<invite>#<room_key>`, reprinted anytime with `/invite`), keeping the host 100% blind to both the room key and keyed channel IDs while automatically authenticating group peers as `[ROOM MEMBER]` via fail-closed HMAC-SHA256 proofs.
 - **Hard Peer-Key Authentication Gate & Strict DM Gate**:
@@ -63,6 +63,26 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 
 *(Optional preverified identities: run `keygen-id alice.id`, share the printed 64-char hex Ed25519 public key out-of-band, and pass `--identity-file alice.id --trusted-peers peers.txt` with `0600` permissions.)*
 
+### Persistent Room (Reusable Invite)
+
+Invites expire after 7 days by default. For an always-on peer such as an AI agent, opt in to a room whose invite never expires:
+
+```sh
+./secure-pq-chat host --persistent \
+  --state-file ~/.config/secure-pq-chat/agent-host.state \
+  --password-file ~/.config/secure-pq-chat/room.pass
+```
+
+Use a dedicated private directory for the state file, because its parent directory is set to `0700`. Run the same command on every start: it prints the same `tc4.` invite, even after a reboot or network change. Clients need a build that supports persistent invites; older builds reject them.
+
+- **Keep the room key fixed**: give every client the same full `tc4.<invite>#<room_key>` in a `0600` `--invite-file`, or let it resume from `--session-file`. Add `--identity-file` and `--trusted-peers` on both sides to stay `[VERIFIED]` (and keep `/dm` available) across restarts.
+- **Start in your own channel**: pass `--channel agent` to `join` on both sides to open `#agent` on every start. Channels organize a room but do not isolate it: anyone with the full invite (and password, if set) can join any channel.
+- **Run under a supervisor** (launchd, systemd): `host` must be running for anyone to connect, and both `host` and `join` exit if their *first* connection fails.
+- **Protect the secrets**: a leaked invite (plus the password, if set) admits anyone until you replace the room, and a stolen state file lets someone impersonate the host. Use a room password and back up the state file privately.
+- **Revoke access**: stop the host, delete the state file, start again, and share the new invite. To change only the password, restart the host with a new `--password-file`; the invite stays the same.
+- **Fails closed**: if the state file is unreadable, corrupt, or cannot be saved, the host exits instead of printing a different invite.
+- **Region**: the invite pins one relay region, so it stops working if that region is removed from the relay map.
+
 ## In-Chat Commands & Shortcuts
 
 | Command / Key | Action |
@@ -92,6 +112,7 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 --password-file <path>   Optional 0600 file containing the room join password (enables password)
 --region <id>            Relay region ID from the trusted relay map (default: 301)
 --state-file <path>      Optional 0600 single-file override (default: multi-session ~/.config/secure-pq-chat/host-sessions/)
+--persistent             Never-expiring room: reuse the same tc4. invite on every start (requires --state-file)
 --no-save                Disable loading/saving host state files
 --relay-map <url>        Custom HTTPS relay map URL
 --relay-ca-file <path>   Optional CA PEM bundle for a private relay/map
@@ -103,6 +124,8 @@ Enter a room join password (at least 16 bytes, hidden prompt) and share the prin
 
 ```text
 --nick <name>            Display nickname (required; never derived from OS username)
+--channel <name>         Open this channel on startup, with or without '#' (default: #general, which always stays open;
+                         quote '#name' in shells; not saved in session files)
 --invite-file <path>     Private (0600) file containing tc4.<invite> or tc4.<invite>#<room_key>
 --password-file <path>   Optional 0600 password file (only used/prompted if the host enabled a password)
 --session-file <path>    Optional 0600 single-file override (default: multi-session ~/.config/secure-pq-chat/sessions/)

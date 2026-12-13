@@ -53,9 +53,38 @@ func TestRelayInviteWireVector(t *testing.T) {
 	if e != nil || !gotPW.RequirePassword() || gotPW != pwInv {
 		t.Fatalf("password-flag invite decode mismatch: err=%v got=%+v", e, gotPW)
 	}
-	pwInv.Flags = 0x02
+	pwInv.Flags = 0x04
 	if _, e := pwInv.encode(now); e == nil {
 		t.Fatal("unknown invite flag bit accepted on encode")
+	}
+}
+
+func TestRelayInvitePersistent(t *testing.T) {
+	// Shared Go/C vector: flag 0x02 with Expires == 0 is valid at any time.
+	const wire = "tc4.BAIAKgAAAAAAAAAAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g"
+	now := time.Unix(1700000000, 0)
+	for _, at := range []time.Time{now, now.AddDate(50, 0, 0)} {
+		i, err := parseRelayInvite(wire, at)
+		if err != nil || !i.Persistent() || i.RequirePassword() || i.Expires != 0 || i.Region != 42 {
+			t.Fatalf("persistent invite rejected at %v: %v", at, err)
+		}
+		if x, err := i.encode(at); err != nil || x != wire {
+			t.Fatalf("persistent wire vector encoding failed: %v", err)
+		}
+	}
+	i, _ := parseRelayInvite(wire, now)
+	i.Flags |= relayInviteFlagRequirePassword
+	if _, err := i.encode(now); err != nil {
+		t.Fatalf("persistent invite with password flag rejected: %v", err)
+	}
+	// The flag and a zero expiry are only valid together.
+	i.Expires = 1700003600
+	if _, err := i.encode(now); err == nil {
+		t.Fatal("persistent invite with an expiry accepted")
+	}
+	i.Flags, i.Expires = 0, 0
+	if _, err := i.encode(now); err == nil {
+		t.Fatal("zero expiry without persistent flag accepted")
 	}
 }
 

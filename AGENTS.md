@@ -14,7 +14,7 @@ Project guidance for AI agents working on `secure-pq-chat` (post-quantum P2P ter
    - Use only the standard library, POSIX/VT100 primitives, and dependencies already present in the repository.
 
 3. **Maintain security invariants**
-   - Preserve mandatory TLS 1.3 hybrid post-quantum key exchange (`X25519MLKEM768`), pinned ephemeral host certificates, and E2EE PQ direct messages (`X25519 + ML-KEM-768` + `AES-256-GCM`).
+   - Preserve mandatory TLS 1.3 hybrid post-quantum key exchange (`X25519MLKEM768`), pinned ephemeral host certificates (sole exception: opt-in `host --persistent` rooms reuse one non-expiring pinned certificate from a `0600` `--state-file`), and E2EE PQ direct messages (`X25519 + ML-KEM-768` + `AES-256-GCM`).
    - Never weaken authentication, rate limiting, secret file permission checks, or memory zeroization (`OPENSSL_cleanse` / `zeroBytes`).
    - Always sanitize untrusted remote input (nicks, messages, errors) so peers cannot inject control characters or terminal escape sequences.
    - Keep C code completely warning-free under `-std=c17 -Wall -Wextra -Wconversion -Werror`.

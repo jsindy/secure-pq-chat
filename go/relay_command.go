@@ -187,23 +187,36 @@ func runRelayCommand(args []string) error {
 	p2pLAN := fs.Bool("p2p-lan", false, "opt-in: advertise local LAN/interface IPs for P2P punching")
 	invitePath := fs.String("invite-file", "", "client invite copied to private 0600 file (default: hidden prompt)")
 	nickFlag := fs.String("nick", "", "client display nickname (required; never derived from OS username)")
+	channelFlag := fs.String("channel", "", "client channel to open on startup, with or without '#' (#general stays open)")
 	identityPath := fs.String("identity-file", "", "optional 0600 Ed25519 identity seed file (default: ephemeral in memory)")
 	trustedPath := fs.String("trusted-peers", "", "optional 0600 file of preverified Ed25519 peer public keys")
 	sessionFile := fs.String("session-file", "", "optional 0600 file to save/resume client join settings (never saves password)")
 	stateFile := fs.String("state-file", "", "optional 0600 file to save/resume host identity & invite (never saves password)")
+	persistent := fs.Bool("persistent", false, "host: never-expiring room whose tc4. invite is reused on every start (requires --state-file)")
 	noSave := fs.Bool("no-save", false, "do not load or save session/host state files")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || *region < 1 || *region > 65535 ||
-		host && (*invitePath != "" || *nickFlag != "" || *identityPath != "" || *trustedPath != "" || *sessionFile != "") ||
-		!host && (*stateFile != "" || *requirePassword) {
+		host && (*invitePath != "" || *nickFlag != "" || *identityPath != "" || *trustedPath != "" || *sessionFile != "" || *channelFlag != "") ||
+		!host && (*stateFile != "" || *requirePassword || *persistent) {
 		return errors.New("invalid relay command arguments")
+	}
+	if *persistent && (*stateFile == "" || *noSave) {
+		return errors.New("--persistent requires --state-file and cannot be combined with --no-save")
 	}
 
 	setFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	startChannel := ""
+	if setFlags["channel"] {
+		startChannel = "#" + strings.TrimPrefix(*channelFlag, "#")
+		if !validChannelName(startChannel) {
+			return errors.New("invalid --channel (use #name, 2-32 chars [a-z0-9._-])")
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -263,6 +276,15 @@ func runRelayCommand(args []string) error {
 					State: saved,
 					Pin:   sha256.Sum256(saved.TLSCertDER),
 				}}
+			} else if *persistent {
+				// Never replace an unusable persistent identity with a new invite.
+				if _, lerr := os.Lstat(hostStatePath); !errors.Is(lerr, os.ErrNotExist) {
+					return fmt.Errorf("cannot resume persistent room from existing --state-file: %w", serr)
+				}
+			}
+			if *persistent && len(hostEntries) > 0 && !hostEntries[0].State.Persistent {
+				hostEntries[0].Clear()
+				return errors.New("--state-file holds an expiring room; use a new path for --persistent")
 			}
 		} else if hostSessionsDir != "" {
 			legacy, _ := defaultSessionPath("host-session")
@@ -270,7 +292,7 @@ func runRelayCommand(args []string) error {
 		}
 		if len(hostEntries) > 0 {
 			picked := 0
-			if isTTY {
+			if isTTY && !*persistent {
 				lines := make([]string, len(hostEntries))
 				for i, e := range hostEntries {
 					lines[i] = formatHostSessionLine(e, now)
@@ -297,7 +319,10 @@ func runRelayCommand(args []string) error {
 					return errors.New("cannot add a room password to a passwordless saved host session (start a new room instead)")
 				}
 				cfg, pin, lerr := loadRelayTLSHost(saved.TLSEd25519Seed, saved.TLSCertDER, now)
-				if lerr != nil {
+				if lerr != nil && *persistent {
+					saved.Clear()
+					return fmt.Errorf("cannot resume persistent room: %w", lerr)
+				} else if lerr != nil {
 					fmt.Fprintf(os.Stderr, "warning: could not resume saved host TLS state (%v); starting new room\n", lerr)
 				} else {
 					inv.Region = saved.Region
@@ -305,8 +330,11 @@ func runRelayCommand(args []string) error {
 					inv.AdmissionSecret = saved.AdmissionSecret
 					inv.HostCertPin = pin
 					if saved.RequirePassword {
-						inv.Flags = relayInviteFlagRequirePassword
+						inv.Flags |= relayInviteFlagRequirePassword
 						hostRequirePassword = true
+					}
+					if saved.Persistent {
+						inv.Flags |= relayInviteFlagPersistent
 					}
 					derpPriv = saved.DERPPriv
 					inner = cfg
@@ -327,8 +355,8 @@ func runRelayCommand(args []string) error {
 					// Update saved_at so resumed room moves to #1 next time.
 					saved.SavedAt = uint64(now.Unix())
 					_ = saveHostStateFile(hostStatePath, saved)
-					fmt.Fprintf(os.Stderr, "resuming saved host session (room %s, region %d, expires in %s)\n",
-						roomTagFromPin(pin), inv.Region, formatExpiryRemaining(inv.Expires, now))
+					fmt.Fprintf(os.Stderr, "resuming saved host session (room %s, region %d, %s)\n",
+						roomTagFromPin(pin), inv.Region, formatExpiry(inv.Expires, now))
 				}
 			}
 			for _, e := range hostEntries {
@@ -338,9 +366,13 @@ func runRelayCommand(args []string) error {
 		if !resumed {
 			hostRequirePassword = *requirePassword || *passwordPath != ""
 			inv.Region = uint16(*region)
-			inv.Expires = uint64(now.Add(7 * 24 * time.Hour).Unix())
+			if *persistent {
+				inv.Flags |= relayInviteFlagPersistent
+			} else {
+				inv.Expires = uint64(now.Add(7 * 24 * time.Hour).Unix())
+			}
 			if hostRequirePassword {
-				inv.Flags = relayInviteFlagRequirePassword
+				inv.Flags |= relayInviteFlagRequirePassword
 			}
 			if _, err = rand.Read(inv.AdmissionSecret[:]); err != nil {
 				return err
@@ -350,7 +382,7 @@ func runRelayCommand(args []string) error {
 			}
 			var tlsSeed [32]byte
 			var certDER []byte
-			inner, inv.HostCertPin, tlsSeed, certDER, err = newRelayTLSHostWithState(now)
+			inner, inv.HostCertPin, tlsSeed, certDER, err = newRelayTLSHostWithState(now, *persistent)
 			if err != nil {
 				return err
 			}
@@ -361,6 +393,7 @@ func runRelayCommand(args []string) error {
 				pendingHostState = &savedHostState{
 					Region:          inv.Region,
 					Expires:         inv.Expires,
+					Persistent:      *persistent,
 					AdmissionSecret: inv.AdmissionSecret,
 					DERPPriv:        derpPriv,
 					TLSEd25519Seed:  tlsSeed,
@@ -376,6 +409,9 @@ func runRelayCommand(args []string) error {
 				zeroBytes(certDER)
 			}
 			zeroBytes(tlsSeed[:])
+		}
+		if inv.Persistent() && !hostRequirePassword {
+			fmt.Fprintln(os.Stderr, "warning: persistent room without a password - anyone who obtains this invite can join until you replace the room")
 		}
 	} else {
 		if !*noSave {
@@ -520,7 +556,7 @@ func runRelayCommand(args []string) error {
 		printedInvite := false
 		backoff := 500 * time.Millisecond
 		for ctx.Err() == nil {
-			if time.Now().Unix() >= int64(inv.Expires) {
+			if !inv.Persistent() && time.Now().Unix() >= int64(inv.Expires) {
 				fmt.Fprintln(os.Stderr, "host invite expired; shutting down")
 				return nil
 			}
@@ -560,9 +596,16 @@ func runRelayCommand(args []string) error {
 								return terr
 							}
 							if pendingHostState != nil && hostStatePath != "" {
-								_ = saveHostStateFile(hostStatePath, pendingHostState)
+								serr := saveHostStateFile(hostStatePath, pendingHostState)
 								pendingHostState.Clear()
 								pendingHostState = nil
+								if serr != nil && *persistent {
+									_ = mux.Close()
+									cancelMux()
+									_ = p2p.Close()
+									_ = link.Close()
+									return fmt.Errorf("could not save persistent --state-file: %w", serr)
+								}
 							}
 							if _, terr = fmt.Fprintln(os.Stdout, token); terr != nil {
 								_ = mux.Close()
@@ -755,5 +798,5 @@ func runRelayCommand(args []string) error {
 	if hasRoomKey {
 		rkPtr = &roomKey
 	}
-	return runRelayRoomClientWithP2P(ctx, initialConn, dialClient, inv.Expires, nick, pw, localID, trustedPeers, rkPtr, bareInvite, generatedRoomKey, onAuthed, os.Stdin, os.Stdout, inv.HostKey)
+	return runRelayRoomClientWithP2P(ctx, initialConn, dialClient, inv.Expires, nick, pw, localID, trustedPeers, rkPtr, bareInvite, generatedRoomKey, startChannel, onAuthed, os.Stdin, os.Stdout, inv.HostKey)
 }

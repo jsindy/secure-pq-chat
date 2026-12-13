@@ -47,14 +47,20 @@ ASCII `tc4.` followed by 144 unpadded base64url characters encoding 108 bytes:
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 1 | Version (`4`) |
-| 1 | 1 | Flags (`0x00` = no room password; bit `0x01` = room password required; all other bits must be `0`) |
+| 1 | 1 | Flags (`0x00` = no room password; bit `0x01` = room password required; bit `0x02` = persistent, never expires; all other bits must be `0`) |
 | 2 | 2 | Relay region ID (`uint16` big-endian, nonzero) |
-| 4 | 8 | Expiry Unix timestamp (`uint64` big-endian; must be `> now` and `<= now + 7d + 5m`) |
+| 4 | 8 | Expiry Unix timestamp (`uint64` big-endian; must be `> now` and `<= now + 7d + 5m`, or exactly `0` if and only if flag `0x02` is set) |
 | 12 | 32 | DERP host Curve25519 public key (nonzero) |
 | 44 | 32 | Inner TLS Ed25519 leaf certificate SHA-256 pin (nonzero) |
 | 76 | 32 | Admission secret (nonzero) |
 
 Port, hostname, room password, and private keys are never included in the invite.
+
+### Persistent Rooms (flag `0x02`)
+
+`host --persistent --state-file <path>` opts in to an invite that never expires. The host leaf certificate uses `notAfter = 99991231235959Z` (RFC 5280 "no well-defined expiration"), because renewing it would change the pin in the invite. The admission secret, DERP key, and certificate key are reused from the `0600` state file (`persistent=1`, `expires=0`) on every start; a missing file creates the room, and any other load or save failure is fatal rather than generating a new invite. Implementations without this flag reject the invite.
+
+Trade-off: the invite is a standing admission credential and the state file a standing host identity until the operator deletes the state file. Neither reveals the room key or past sessions: TLS and pairwise key exchanges remain ephemeral.
 
 ### Optional Client-Side Room-Key Fragment (`#<room_key>`)
 
@@ -66,7 +72,7 @@ Clients may append `#<43-char-canonical-base64url-32-byte-key>` (total 192 chars
 
 - **Outer DERP**: HTTPS `GET /derp` (`Upgrade: DERP`), Curve25519 NaCl box handshake (`ServerKey`, `ClientInfo`, `ServerInfo`), `SendPacket`/`RecvPacket`, `Ping`/`Pong`.
 - **Reliable Packet Stream (`TCR3`)**: Stop-and-wait authenticated reliable byte stream over DERP or direct UDP (`SYN`, `SYNACK`, `DATA`, `ACK`, `FIN`, `PING`, `PONG`).
-- **Inner TLS 1.3**: Mandatory TLS 1.3, `X25519MLKEM768` only, Ed25519 ephemeral leaf certificate pinned by SHA-256, session tickets disabled.
+- **Inner TLS 1.3**: Mandatory TLS 1.3, `X25519MLKEM768` only, Ed25519 leaf certificate pinned by SHA-256 (7-day by default, non-expiring for persistent rooms), session tickets disabled.
 - **Direct-by-Default P2P UDP**:
   - Enabled by default; `--relay-only` disables UDP P2P for that endpoint.
   - After `AUTH_OK`, both endpoints export a **per-peer 32-byte P2P MAC key** from TLS 1.3 via `ExportKeyingMaterial("EXPORTER-tailcat-v4-p2p", empty, 32)`.

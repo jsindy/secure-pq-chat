@@ -15,6 +15,8 @@ const (
 	relayInvitePrefix              = "tc4."
 	relayInviteVersion             = 4
 	relayInviteFlagRequirePassword = uint8(1 << 0)
+	relayInviteFlagPersistent      = uint8(1 << 1) // never expires; requires Expires == 0
+	relayInviteKnownFlags          = relayInviteFlagRequirePassword | relayInviteFlagPersistent
 	relayInviteBytes               = 108
 	relayInviteChars               = len(relayInvitePrefix) + 144
 	relayRoomKeyBytes              = 32
@@ -37,10 +39,23 @@ func (i relayInvite) RequirePassword() bool {
 	return (i.Flags & relayInviteFlagRequirePassword) != 0
 }
 
-func (i relayInvite) valid(now time.Time) bool {
+func (i relayInvite) Persistent() bool {
+	return (i.Flags & relayInviteFlagPersistent) != 0
+}
+
+// validRelayExpiry requires persistent rooms to carry exactly 0 and all other
+// rooms to expire within relayInviteMaxFuture.
+func validRelayExpiry(expires uint64, persistent bool, now time.Time) bool {
+	if persistent {
+		return expires == 0
+	}
 	n := now.Unix()
-	return n > 0 && (i.Flags&^relayInviteFlagRequirePassword) == 0 && i.Region != 0 &&
-		i.Expires > uint64(n) && i.Expires-uint64(n) <= relayInviteMaxFuture &&
+	return n > 0 && expires > uint64(n) && expires-uint64(n) <= relayInviteMaxFuture
+}
+
+func (i relayInvite) valid(now time.Time) bool {
+	return (i.Flags&^relayInviteKnownFlags) == 0 && i.Region != 0 &&
+		validRelayExpiry(i.Expires, i.Persistent(), now) &&
 		i.HostKey != [32]byte{} && i.HostCertPin != [32]byte{} &&
 		i.AdmissionSecret != [32]byte{}
 }
@@ -70,7 +85,7 @@ func parseRelayInvite(s string, now time.Time) (relayInvite, error) {
 	var b [relayInviteBytes]byte
 	defer zeroBytes(b[:])
 	n, e := base64.RawURLEncoding.Strict().Decode(b[:], []byte(s[len(relayInvitePrefix):]))
-	if e != nil || n != len(b) || b[0] != relayInviteVersion || (b[1]&^relayInviteFlagRequirePassword) != 0 {
+	if e != nil || n != len(b) || b[0] != relayInviteVersion || (b[1]&^relayInviteKnownFlags) != 0 {
 		return i, bad
 	}
 	i.Flags = b[1]

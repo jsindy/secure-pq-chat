@@ -9,6 +9,47 @@ import (
 	"time"
 )
 
+func TestPersistentHostState(t *testing.T) {
+	now := time.Now()
+	future := now.AddDate(50, 0, 0)
+	_, pin, seed, der, err := newRelayTLSHostWithState(now, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "host.state")
+	hs := &savedHostState{Region: 301, Persistent: true, TLSEd25519Seed: seed, TLSCertDER: der, RelayMap: defaultDERPMapURL}
+	_, _ = rand.Read(hs.AdmissionSecret[:])
+	_, _ = rand.Read(hs.DERPPriv[:])
+	if err := saveHostStateFile(path, hs); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadHostStateFile(path, future)
+	if err != nil || !got.Persistent || got.Expires != 0 {
+		t.Fatalf("persistent host state rejected: %v", err)
+	}
+	if _, gotPin, err := loadRelayTLSHost(got.TLSEd25519Seed, got.TLSCertDER, future); err != nil || gotPin != pin {
+		t.Fatalf("persistent host certificate rejected: %v", err)
+	}
+	if line := formatHostSessionLine(&savedHostEntry{State: got, Pin: pin}, future); !strings.Contains(line, "never expires") {
+		t.Fatalf("unexpected session line: %q", line)
+	}
+	// A zero expiry without the persistent marker (or the reverse) fails closed.
+	hs.Persistent = false
+	if err := saveHostStateFile(path, hs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadHostStateFile(path, now); err == nil {
+		t.Fatal("zero expiry without persistent marker accepted")
+	}
+	hs.Persistent, hs.Expires = true, uint64(now.Add(time.Hour).Unix())
+	if err := saveHostStateFile(path, hs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadHostStateFile(path, now); err == nil {
+		t.Fatal("persistent state with an expiry accepted")
+	}
+}
+
 func TestSavedClientSessionAndHostState(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
@@ -76,7 +117,7 @@ func TestSavedClientSessionAndHostState(t *testing.T) {
 	}
 
 	// Host state round-trip + TLS cert reload produces identical HostCertPin.
-	_, pin, seed, certDER, err := newRelayTLSHostWithState(now)
+	_, pin, seed, certDER, err := newRelayTLSHostWithState(now, false)
 	if err != nil {
 		t.Fatal(err)
 	}

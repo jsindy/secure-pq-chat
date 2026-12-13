@@ -202,8 +202,12 @@ void tc_delete_private_file(const char *path) {
     (void)unlink(path);
 }
 
-void tc_format_expiry_remaining(uint64_t expires, uint64_t now, char *out, size_t out_cap) {
+void tc_format_expiry(uint64_t expires, uint64_t now, char *out, size_t out_cap) {
     if (!out || out_cap == 0) return;
+    if (expires == 0) {
+        (void)snprintf(out, out_cap, "never expires");
+        return;
+    }
     if (expires <= now) {
         (void)snprintf(out, out_cap, "expired");
         return;
@@ -212,9 +216,9 @@ void tc_format_expiry_remaining(uint64_t expires, uint64_t now, char *out, size_
     uint64_t days = rem / 86400u;
     uint64_t hours = (rem % 86400u) / 3600u;
     uint64_t mins = (rem % 3600u) / 60u;
-    if (days > 0) (void)snprintf(out, out_cap, "%llud %lluh", (unsigned long long)days, (unsigned long long)hours);
-    else if (hours > 0) (void)snprintf(out, out_cap, "%lluh %llum", (unsigned long long)hours, (unsigned long long)mins);
-    else (void)snprintf(out, out_cap, "%llum", (unsigned long long)(mins > 0 ? mins : 1u));
+    if (days > 0) (void)snprintf(out, out_cap, "expires in %llud %lluh", (unsigned long long)days, (unsigned long long)hours);
+    else if (hours > 0) (void)snprintf(out, out_cap, "expires in %lluh %llum", (unsigned long long)hours, (unsigned long long)mins);
+    else (void)snprintf(out, out_cap, "expires in %llum", (unsigned long long)(mins > 0 ? mins : 1u));
 }
 
 void tc_saved_client_session_clear(tc_saved_client_session *s) {
@@ -377,8 +381,8 @@ int tc_save_host_state(const char *path, const tc_saved_host_state *h) {
         if (now > 0) saved_at = (uint64_t)now;
     }
     int n = snprintf(buf, 16384u,
-                     "v=1\nregion=%u\nexpires=%llu\nadmission_secret=%s\nderp_priv=%s\ntls_ed25519_seed=%s\ntls_cert_der=%s\nrelay_map=%s\nrelay_ca=%s\nrelay_only=%d\np2p_lan=%d\nrequire_pw=%d\nsaved_at=%llu\n",
-                     (unsigned)h->region, (unsigned long long)h->expires,
+                     "v=1\nregion=%u\nexpires=%llu\npersistent=%d\nadmission_secret=%s\nderp_priv=%s\ntls_ed25519_seed=%s\ntls_cert_der=%s\nrelay_map=%s\nrelay_ca=%s\nrelay_only=%d\np2p_lan=%d\nrequire_pw=%d\nsaved_at=%llu\n",
+                     (unsigned)h->region, (unsigned long long)h->expires, h->persistent ? 1 : 0,
                      adm_hex, derp_hex, seed_hex, cert_hex,
                      h->relay_map, h->relay_ca,
                      h->relay_only ? 1 : 0, h->p2p_lan ? 1 : 0,
@@ -461,6 +465,8 @@ int tc_load_host_state(const char *path, uint64_t now, tc_saved_host_state *out)
             } else {
                 field_err = 1;
             }
+        } else if (klen == 10u && memcmp(line, "persistent", 10u) == 0) {
+            out->persistent = (vlen == 1u && vbuf[0] == '1');
         } else if (klen == 16u && memcmp(line, "admission_secret", 16u) == 0) {
             size_t dl = 0;
             if (hex_decode(vbuf, out->admission_secret, 32u, &dl) != 0 || dl != 32u) {
@@ -504,8 +510,8 @@ int tc_load_host_state(const char *path, uint64_t now, tc_saved_host_state *out)
     OPENSSL_cleanse(raw, 16384u);
     free(raw);
 
-    if (!ver_ok || field_err || out->region == 0 || out->expires <= now ||
-        out->expires - now > TC_RELAY_INVITE_MAX_FUTURE ||
+    if (!ver_ok || field_err || out->region == 0 ||
+        !tc_invite_expiry_valid(out->expires, out->persistent, now) ||
         sodium_is_zero(out->admission_secret, 32u) ||
         sodium_is_zero(out->derp_priv, 32u) ||
         sodium_is_zero(out->tls_ed25519_seed, 32u) ||
@@ -654,11 +660,11 @@ void tc_format_client_session_line(const tc_saved_client_entry *e, uint64_t now,
     if (!e || !out || out_cap == 0) return;
     char tag[9], exp_str[32];
     tc_room_tag_from_pin(e->inv.host_cert_pin, tag);
-    tc_format_expiry_remaining(e->inv.expires, now, exp_str, sizeof(exp_str));
+    tc_format_expiry(e->inv.expires, now, exp_str, sizeof(exp_str));
     const char *mode = e->has_room_key
         ? ((e->inv.flags & TC_INVITE_FLAG_PASSWORD) ? "room-key, password" : "room-key")
         : ((e->inv.flags & TC_INVITE_FLAG_PASSWORD) ? "manual /verify, password" : "manual /verify");
-    (void)snprintf(out, out_cap, "room %s | nick=%s | region=%u | %s | expires in %s",
+    (void)snprintf(out, out_cap, "room %s | nick=%s | region=%u | %s | %s",
                    tag, e->session.nick, (unsigned)e->inv.region, mode, exp_str);
 }
 
@@ -666,8 +672,8 @@ void tc_format_host_session_line(const tc_saved_host_entry *e, uint64_t now, cha
     if (!e || !out || out_cap == 0) return;
     char tag[9], exp_str[32];
     tc_room_tag_from_pin(e->pin, tag);
-    tc_format_expiry_remaining(e->state.expires, now, exp_str, sizeof(exp_str));
+    tc_format_expiry(e->state.expires, now, exp_str, sizeof(exp_str));
     const char *pw_str = e->state.require_password ? "password" : "no password";
-    (void)snprintf(out, out_cap, "room %s | region=%u | %s | expires in %s",
+    (void)snprintf(out, out_cap, "room %s | region=%u | %s | %s",
                    tag, (unsigned)e->state.region, pw_str, exp_str);
 }
