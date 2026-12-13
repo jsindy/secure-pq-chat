@@ -106,7 +106,7 @@ func encodeRoomKey(key [relayRoomKeyBytes]byte) string {
 
 func parseRoomKey(s string) ([relayRoomKeyBytes]byte, error) {
 	var key [relayRoomKeyBytes]byte
-	bad := errors.New("invalid room key")
+	bad := errors.New("invalid server key")
 	if len(s) != relayRoomKeyChars {
 		return key, bad
 	}

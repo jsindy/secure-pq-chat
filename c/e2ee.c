@@ -32,6 +32,9 @@ static const uint8_t DOM_CHAN_MSG_AAD[13]     = "tc4-chan-msg";
 static const uint8_t DOM_CHAN_ID[9]           = "tc4-chan";
 static const uint8_t DOM_CHAN_KEY[13]         = { 't','c','4','-','c','h','a','n','-','k','e','y',0x01 };
 
+static const uint8_t DOM_CHAN_PW_ID[15]       = { 't','c','4','-','c','h','a','n','-','p','w','-','i','d',0x01 };
+static const uint8_t DOM_CHAN_PW_MSG[16]      = { 't','c','4','-','c','h','a','n','-','p','w','-','m','s','g',0x01 };
+
 static void put_be16(uint8_t p[2], uint16_t v) {
     p[0] = (uint8_t)(v >> 8);
     p[1] = (uint8_t)(v & 0xffu);
@@ -117,6 +120,35 @@ void tc_compute_channel_id_keyed(const char *name, const uint8_t *room_key, uint
 
 void tc_compute_channel_id(const char *name, uint8_t out[TC_CHAN_ID_LEN]) {
     tc_compute_channel_id_keyed(name, NULL, out);
+}
+
+int tc_derive_channel_password(const char *name, const uint8_t *pw, size_t pw_len, const uint8_t *room_key,
+                               uint8_t cid_out[TC_CHAN_ID_LEN], uint8_t pw_key_out[32]) {
+    _Static_assert(TC_CHAN_ID_LEN == crypto_pwhash_SALTBYTES, "channel ID is the Argon2id salt");
+    uint8_t salt[TC_CHAN_ID_LEN], root[32], sum[32], id_msg[sizeof(DOM_CHAN_PW_ID) + 32u] = {0};
+    tc_compute_channel_id_keyed(name, room_key, salt);
+    /* Bind the ID to the server key so the blind host cannot test guesses against it. */
+    memcpy(id_msg, DOM_CHAN_PW_ID, sizeof(DOM_CHAN_PW_ID));
+    if (room_key) memcpy(id_msg + sizeof(DOM_CHAN_PW_ID), room_key, 32u);
+    int rc = (crypto_pwhash(root, sizeof(root), (const char *)pw, pw_len, salt, 3u, (size_t)64u * 1024u * 1024u,
+                            crypto_pwhash_ALG_ARGON2ID13) == 0 &&
+              hmac_sha256(root, id_msg, sizeof(id_msg), sum) == 0 &&
+              hmac_sha256(root, DOM_CHAN_PW_MSG, sizeof(DOM_CHAN_PW_MSG), pw_key_out) == 0) ? 0 : -1;
+    if (rc == 0) memcpy(cid_out, sum, TC_CHAN_ID_LEN);
+    OPENSSL_cleanse(root, sizeof(root));
+    OPENSSL_cleanse(sum, sizeof(sum));
+    OPENSSL_cleanse(id_msg, sizeof(id_msg));
+    return rc;
+}
+
+/* Replaces msg_key with HMAC(pw_key, msg_key) in password channels. */
+static int mix_channel_password(uint8_t msg_key[32], const uint8_t *pw_key) {
+    if (!pw_key) return 0;
+    uint8_t mixed[32];
+    int rc = hmac_sha256(pw_key, msg_key, 32u, mixed);
+    if (rc == 0) memcpy(msg_key, mixed, 32u);
+    OPENSSL_cleanse(mixed, sizeof(mixed));
+    return rc;
 }
 
 void tc_format_sas(const uint8_t sas[8], char out[20]) {
@@ -896,7 +928,8 @@ int tc_sender_chain_encrypt(tc_sender_chain *sc,
                             const char *nick, size_t nick_len,
                             const char *text, size_t text_len,
                             uint32_t *key_id_out, uint64_t *seq_out,
-                            uint8_t *ct_out, size_t ct_cap, size_t *ct_len_out) {
+                            uint8_t *ct_out, size_t ct_cap, size_t *ct_len_out,
+                            const uint8_t *pw_key) {
     if (!sc || !sc->active || sc->seq == 0 || sc->seq == UINT64_MAX) return -1;
     if (!nick || nick_len == 0 || nick_len > TC_NICK_MAX || !text || text_len == 0 || text_len > TC_MSG_MAX) return -1;
 
@@ -911,7 +944,8 @@ int tc_sender_chain_encrypt(tc_sender_chain *sc,
         return -1;
     }
     build_chan_aad(chan_id, src_id, sc->key_id, sc->seq, aad);
-    int rc = seal_gcm(msg_key, sc->seq, aad, sizeof(aad), pt, 1u + nick_len + text_len, ct_out, ct_cap, ct_len_out);
+    int rc = mix_channel_password(msg_key, pw_key);
+    if (rc == 0) rc = seal_gcm(msg_key, sc->seq, aad, sizeof(aad), pt, 1u + nick_len + text_len, ct_out, ct_cap, ct_len_out);
     OPENSSL_cleanse(pt, sizeof(pt));
     OPENSSL_cleanse(msg_key, sizeof(msg_key));
     if (rc != 0) {
@@ -931,7 +965,8 @@ int tc_sender_chain_decrypt(tc_sender_chain *sc,
                             uint32_t key_id, uint64_t seq,
                             const uint8_t *ct, size_t ct_len,
                             char *nick_out, size_t *nick_len_out,
-                            char *text_out, size_t text_cap, size_t *text_len_out) {
+                            char *text_out, size_t text_cap, size_t *text_len_out,
+                            const uint8_t *pw_key) {
     if (!sc || !sc->active || key_id != sc->key_id) return -1;
     if (sc->seq == 0 || sc->seq == UINT64_MAX || seq == 0 || seq == UINT64_MAX ||
         seq < sc->seq || seq - sc->seq > TC_MAX_RATCHET_SKIP) return -1;
@@ -951,7 +986,8 @@ int tc_sender_chain_decrypt(tc_sender_chain *sc,
     build_chan_aad(chan_id, src_id, key_id, seq, aad);
     uint8_t pt[1u + TC_NICK_MAX + TC_MSG_MAX];
     size_t pt_len = 0;
-    int rc = open_gcm(msg_key, seq, aad, sizeof(aad), ct, ct_len, pt, sizeof(pt), &pt_len);
+    int rc = mix_channel_password(msg_key, pw_key);
+    if (rc == 0) rc = open_gcm(msg_key, seq, aad, sizeof(aad), ct, ct_len, pt, sizeof(pt), &pt_len);
     OPENSSL_cleanse(msg_key, sizeof(msg_key));
     if (rc != 0 || pt_len < 2u) {
         OPENSSL_cleanse(chain, sizeof(chain));

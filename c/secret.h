@@ -7,6 +7,8 @@
 #define TC_NICK_MAX 20u
 #define TC_CHAN_NAME_MAX 32u
 #define TC_MSG_MAX 1024u
+#define TC_CHAN_PW_MIN 16u
+#define TC_CHAN_PW_MAX 256u
 #define TC_TRUSTED_PEERS_MAX 256u
 
 typedef struct {

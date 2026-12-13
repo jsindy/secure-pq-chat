@@ -180,15 +180,15 @@ func TestSenderChainForwardSecrecyAndRotation(t *testing.T) {
 	}
 	rx = tx // copy initial epoch key to verified peer
 
-	kid, seq, ct, err := tx.Encrypt(cid, src, "alice", "hello #ops")
+	kid, seq, ct, err := tx.Encrypt(cid, src, "alice", "hello #ops", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nick, text, err := rx.Decrypt(cid, src, kid, seq, ct)
+	nick, text, err := rx.Decrypt(cid, src, kid, seq, ct, nil)
 	if err != nil || nick != "alice" || text != "hello #ops" {
 		t.Fatalf("channel decrypt failed: %v %q %q", err, nick, text)
 	}
-	if _, _, err := rx.Decrypt(cid, src, kid, seq, ct); err == nil {
+	if _, _, err := rx.Decrypt(cid, src, kid, seq, ct, nil); err == nil {
 		t.Fatal("replayed channel message accepted")
 	}
 
@@ -196,11 +196,11 @@ func TestSenderChainForwardSecrecyAndRotation(t *testing.T) {
 	if err := tx.Rotate(); err != nil {
 		t.Fatal(err)
 	}
-	kid2, seq2, ct2, err := tx.Encrypt(cid, src, "alice", "post-leave secret")
+	kid2, seq2, ct2, err := tx.Encrypt(cid, src, "alice", "post-leave secret", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := rx.Decrypt(cid, src, kid2, seq2, ct2); err == nil {
+	if _, _, err := rx.Decrypt(cid, src, kid2, seq2, ct2, nil); err == nil {
 		t.Fatal("departed peer decrypted post-rotation channel message")
 	}
 }
@@ -346,12 +346,12 @@ func TestRoomKeyHandshakeProofsAndKeyedChannelID(t *testing.T) {
 	defer sessB.Clear()
 	initMsg, err := sessA.initiate(idA, peerA, peerB, bB, &rk)
 	if err != nil || len(initMsg) != e2eePairInitLen {
-		t.Fatalf("room-key initiate failed: err=%v len=%d", err, len(initMsg))
+		t.Fatalf("server-key initiate failed: err=%v len=%d", err, len(initMsg))
 	}
 	// Wrong room key on responder must fail closed.
 	var sessWrong pairSession
 	if _, err := sessWrong.respond(idB, peerB, peerA, bA, initMsg, &wrongRK); err == nil {
-		t.Fatal("responder accepted PAIR_INIT_RK with wrong room key")
+		t.Fatal("responder accepted PAIR_INIT_RK with wrong server key")
 	}
 	// Downgrade (nil roomKey on responder) must fail closed.
 	if _, err := sessWrong.respond(idB, peerB, peerA, bA, initMsg, nil); err == nil {
@@ -359,7 +359,7 @@ func TestRoomKeyHandshakeProofsAndKeyedChannelID(t *testing.T) {
 	}
 	ackMsg, err := sessB.respond(idB, peerB, peerA, bA, initMsg, &rk)
 	if err != nil || len(ackMsg) != e2eePairAckRKLen {
-		t.Fatalf("room-key respond failed: err=%v len=%d", err, len(ackMsg))
+		t.Fatalf("server-key respond failed: err=%v len=%d", err, len(ackMsg))
 	}
 	// Replay of PAIR_INIT_RK must fail closed.
 	var sessReplay pairSession
@@ -368,10 +368,10 @@ func TestRoomKeyHandshakeProofsAndKeyedChannelID(t *testing.T) {
 	}
 	// Downgrade / mode mismatch on finishAck must fail closed.
 	if _, err := sessA.finishAck(ackMsg[:e2eePairAckLen], &rk); err == nil {
-		t.Fatal("truncated classic PAIR_ACK accepted in room-key mode")
+		t.Fatal("truncated classic PAIR_ACK accepted in server-key mode")
 	}
 	if _, err := sessA.finishAck(ackMsg, nil); err == nil {
-		t.Fatal("nil room key accepted on room-key initiator")
+		t.Fatal("nil server key accepted on server-key initiator")
 	}
 
 	// Tampered proof_resp must fail closed and clear initiator session.
@@ -396,7 +396,7 @@ func TestRoomKeyHandshakeProofsAndKeyedChannelID(t *testing.T) {
 
 	confirmMsg, err := sessA.finishAck(ackMsg, &rk)
 	if err != nil || len(confirmMsg) != e2eePairConfirmRKLen {
-		t.Fatalf("room-key finishAck failed: err=%v len=%d", err, len(confirmMsg))
+		t.Fatalf("server-key finishAck failed: err=%v len=%d", err, len(confirmMsg))
 	}
 
 	// Tampered proof_init must fail closed and clear responder session.
@@ -424,10 +424,10 @@ func TestRoomKeyHandshakeProofsAndKeyedChannelID(t *testing.T) {
 	sessATamp2.Clear()
 
 	if err := sessB.finishConfirm(confirmMsg, &rk); err != nil {
-		t.Fatalf("room-key finishConfirm failed: %v", err)
+		t.Fatalf("server-key finishConfirm failed: %v", err)
 	}
 	if sessA.sas != sessB.sas {
-		t.Fatalf("room-key SAS mismatch: %x vs %x", sessA.sas, sessB.sas)
+		t.Fatalf("server-key SAS mismatch: %x vs %x", sessA.sas, sessB.sas)
 	}
 
 	// Room-member trust unlocks channels/pairwise messaging, while DM remains gated until idVerified.
@@ -443,5 +443,59 @@ func TestRoomKeyHandshakeProofsAndKeyedChannelID(t *testing.T) {
 	pt, err := sessB.decryptPair(seq, ct)
 	if err != nil || !bytes.Equal(pt, []byte{innerHello, 5, 'a', 'l', 'i', 'c', 'e'}) {
 		t.Fatalf("decryptPair failed for roomVerified peer: %v %x", err, pt)
+	}
+}
+
+// Argon2id(t=3, m=64MiB, p=1) over "correct horse battery staple" for #agent, server key 01..20.
+const channelPasswordVector = "f62109b7dd645c6f755be58c514561d2ebac2639a4b2bc7bfda5265167f8d20676eb06ded4411fff7170ee62b2a26d4c"
+
+func TestChannelPassword(t *testing.T) {
+	var rk [32]byte
+	for i := range rk {
+		rk[i] = byte(i + 1)
+	}
+	pw := []byte("correct horse battery staple")
+	cid, key := deriveChannelPassword("#Agent", pw, &rk)
+	// Shared Go/C vector.
+	if got := hex.EncodeToString(cid[:]) + hex.EncodeToString(key[:]); got != channelPasswordVector {
+		t.Fatalf("channel password vector mismatch: %s", got)
+	}
+	openCID := computeChannelIDWithKey("#agent", &rk)
+	otherCID, otherKey := deriveChannelPassword("#agent", []byte("correct horse battery stapler"), &rk)
+	var rk2 [32]byte
+	rkCID, _ := deriveChannelPassword("#agent", pw, &rk2)
+	nameCID, _ := deriveChannelPassword("#agent2", pw, &rk)
+	if cid == openCID || cid == otherCID || cid == rkCID || cid == nameCID {
+		t.Fatal("channel password did not separate channel IDs")
+	}
+
+	// A member without the password may subscribe to the ID and receive the Sender Key.
+	src := [e2eePeerIDLen]byte{1}
+	var tx senderChain
+	if err := tx.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	snoop, wrong, rx := tx, tx, tx
+	kid, seq, ct, err := tx.Encrypt(cid, src, "alice", "secret", &key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := snoop.Decrypt(cid, src, kid, seq, ct, nil); err == nil {
+		t.Fatal("member without the channel password decrypted a message")
+	}
+	if _, _, err := wrong.Decrypt(cid, src, kid, seq, ct, &otherKey); err == nil {
+		t.Fatal("member with the wrong channel password decrypted a message")
+	}
+	if _, text, err := rx.Decrypt(cid, src, kid, seq, ct, &key); err != nil || text != "secret" {
+		t.Fatalf("member with the channel password could not decrypt: %v", err)
+	}
+	// ...and cannot post either.
+	kid, seq, ct, err = snoop.Encrypt(cid, src, "mallory", "injected", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := senderChain{active: true, keyID: kid, seq: seq, chain: wrong.chain}
+	if _, _, err := forged.Decrypt(cid, src, kid, seq, ct, &key); err == nil {
+		t.Fatal("message from a member without the channel password was accepted")
 	}
 }

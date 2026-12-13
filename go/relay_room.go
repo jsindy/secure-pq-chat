@@ -203,10 +203,10 @@ func newRelayRoom(password []byte) (*relayRoom, error) {
 		return r, nil
 	}
 	if len(password) < minJoinPasswordBytes || len(password) > relayRoomMaxPass {
-		return nil, errors.New("invalid room password length")
+		return nil, errors.New("invalid server password length")
 	}
 	if _, err := cryptorand.Read(r.authKey[:]); err != nil {
-		return nil, fmt.Errorf("initializing room auth key: %w", err)
+		return nil, fmt.Errorf("initializing server auth key: %w", err)
 	}
 	mac := hmac.New(sha256.New, r.authKey[:])
 	_, _ = mac.Write(password)
@@ -699,6 +699,7 @@ func runRelayRoomClientWithP2P(
 	bareInvite []byte,
 	generatedRoomKey bool,
 	startChannel string,
+	startPassword []byte,
 	onAuthed func(),
 	in io.Reader,
 	out io.Writer,
@@ -792,24 +793,28 @@ func runRelayRoomClientWithP2P(
 	}
 
 	setupP2P(cur, writeFrame)
-	if err := ui.JoinChannel("#general"); err != nil {
+	if err := ui.JoinChannel("#general", nil); err != nil {
 		return err
 	}
 	if startChannel != "" {
-		if err := ui.JoinChannel(startChannel); err != nil {
+		if err := ui.JoinChannel(startChannel, startPassword); err != nil {
 			return err
 		}
 	}
 	if ui.IsTTY() {
 		if roomKey != nil {
-			ui.PrintSys(fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE [room-key mode] (type /invite or /help)", nick, formatPeerIDShort(myPeerID)))
+			ui.PrintSys(fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE [server-key mode] (type /invite or /help)", nick, formatPeerIDShort(myPeerID)))
 		} else {
 			ui.PrintSys(fmt.Sprintf("connected as %s (%s) — blind host, hybrid PQ TLS + E2EE ready (type /help)", nick, formatPeerIDShort(myPeerID)))
 		}
 	}
-	if generatedRoomKey {
+	showInvite := generatedRoomKey
+	if ui.IsTTY() {
+		showInvite = startChannel == "" // otherwise already shown when startChannel opened
+	}
+	if showInvite {
 		if share := ui.ShareInvite(); share != "" {
-			ui.PrintSys("Share room invite: " + share)
+			ui.PrintSys("Share server invite: " + share)
 		}
 	}
 

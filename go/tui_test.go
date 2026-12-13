@@ -315,8 +315,8 @@ func TestTUIRoomMemberTrustDMGateAndInvite(t *testing.T) {
 	}
 	pump()
 
-	if !strings.Contains(outA.String(), "[ROOM MEMBER]") || !strings.Contains(outA.String(), "is bob [ROOM MEMBER]") {
-		t.Fatalf("expected bob as [ROOM MEMBER] on alice, got: %s", outA.String())
+	if !strings.Contains(outA.String(), "[SERVER MEMBER]") || !strings.Contains(outA.String(), "is bob [SERVER MEMBER]") {
+		t.Fatalf("expected bob as [SERVER MEMBER] on alice, got: %s", outA.String())
 	}
 
 	// /invite prints shareable tc4.<invite>#<room_key>.
@@ -324,21 +324,21 @@ func TestTUIRoomMemberTrustDMGateAndInvite(t *testing.T) {
 	if err := uiA.SubmitLine([]byte("/invite")); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(outA.String(), "Share room invite: "+bare+"#"+encodeRoomKey(rk)) {
+	if !strings.Contains(outA.String(), "Share server invite: "+bare+"#"+encodeRoomKey(rk)) {
 		t.Fatalf("unexpected /invite output: %s", outA.String())
 	}
 
-	// /dm MUST be blocked for [ROOM MEMBER].
+	// /dm MUST be blocked for [SERVER MEMBER].
 	outA.Reset()
 	if err := uiA.SubmitLine([]byte("/dm bob")); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(outA.String(), "blocked:") || !strings.Contains(outA.String(), "[ROOM MEMBER]") {
-		t.Fatalf("expected /dm blocked for ROOM MEMBER, got: %s", outA.String())
+	if !strings.Contains(outA.String(), "blocked:") || !strings.Contains(outA.String(), "[SERVER MEMBER]") {
+		t.Fatalf("expected /dm blocked for SERVER MEMBER, got: %s", outA.String())
 	}
 
 	// Upgrade via /verify bob <SAS> on Alice ONLY -> Alice sends /dm bob ->
-	// Bob (who still sees Alice as [ROOM MEMBER]) MUST be notified once and
+	// Bob (who still sees Alice as [SERVER MEMBER]) MUST be notified once and
 	// remember the pending DM offer until Bob runs /verify!
 	sasStr := formatSASCode(uiA.peers[peerB].pair.sas)
 	outA.Reset()
@@ -354,7 +354,7 @@ func TestTUIRoomMemberTrustDMGateAndInvite(t *testing.T) {
 	}
 	pump()
 	if !strings.Contains(outB.String(), "wants a PQ E2EE DM") || !strings.Contains(outB.String(), "/verify") {
-		t.Fatalf("expected room-member DM notification with /verify hint on bob, got: %s", outB.String())
+		t.Fatalf("expected server-member DM notification with /verify hint on bob, got: %s", outB.String())
 	}
 	if uiB.peers[peerA].dmState != dmStateNone || !uiB.peers[peerA].pendingDMOffer {
 		t.Fatalf("expected dmState=None and pendingDMOffer=true before bob verifies, got dmState=%d pending=%v idV=%v rmV=%v outB=%q",
@@ -713,4 +713,74 @@ func TestTUIStartupBanner(t *testing.T) {
 	if nonTTY.tabs[0].count != 0 {
 		t.Fatalf("non-TTY banner count=%d, want 0", nonTTY.tabs[0].count)
 	}
+}
+
+func TestTUIChannelPassword(t *testing.T) {
+	id, err := newLocalIdentity(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer id.Clear()
+	rk := [relayRoomKeyBytes]byte{1}
+	bare := "tc4." + strings.Repeat("A", 144)
+	var out bytes.Buffer
+	ui := newClientUI(nil, &out, "alice", [e2eePeerIDLen]byte{1}, id, nil, &rk, []byte(bare), func(byte, []byte) error { return nil })
+	defer ui.Close()
+	submit := func(s string) string {
+		out.Reset()
+		if err := ui.SubmitLine([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+
+	const pw = "correct horse battery"
+	if got := submit("/join #agent tooshort"); !strings.Contains(got, errChannelPassword.Error()) || ui.curTab != 0 {
+		t.Fatalf("short channel password accepted: %q", got)
+	}
+	if got := submit("/join #general " + pw); !strings.Contains(got, errChannelPassword.Error()) {
+		t.Fatalf("#general password accepted: %q", got)
+	}
+	got := submit("/join #agent  " + pw + " ")
+	tab := &ui.tabs[ui.curTab]
+	wantCID, wantKey := deriveChannelPassword("#agent", []byte(pw), &rk)
+	if tab.name != "#agent" || !tab.hasPw || tab.chanID != wantCID || tab.pwKey != wantKey {
+		t.Fatal("password channel not opened with the expected keys")
+	}
+	if !strings.Contains(got, "password-protected") || strings.Contains(got, pw) || strings.Contains(got, bare) {
+		t.Fatalf("piped output must explain the channel without leaking secrets: %q", got)
+	}
+	if got := submit("/join #agent another password here"); !strings.Contains(got, "already open") || tab.chanID != wantCID {
+		t.Fatalf("channel password silently changed: %q", got)
+	}
+	submit("/general")
+	submit("/join #agent")
+	if ui.curTab == 0 || !strings.Contains(submit("/channels"), "#agent (password)") {
+		t.Fatal("/join without a password should switch to the open password channel")
+	}
+	if strings.Contains(submit("/part #agent"), "cannot part") || ui.tabs[1].used || ui.tabs[1].pwKey != ([32]byte{}) {
+		t.Fatal("password channel was not parted and wiped")
+	}
+
+	// On a TTY the invite is shown and the password is masked and kept out of history.
+	ui.active, ui.rows, ui.cols = true, 24, 120
+	submit("/join #tty " + pw)
+	if got := out.String(); !strings.Contains(got, "Share server invite: ") || strings.Contains(got, pw) {
+		t.Fatalf("TTY join must show the invite but never the password: %q", got)
+	}
+	ui.setInputLocked([]byte("/join #x sécret pass"))
+	var bar bytes.Buffer
+	ui.appendInputBarLocked(&bar)
+	if s := bar.String(); !strings.Contains(s, "/join #x ***********") || strings.Contains(s, "cret") {
+		t.Fatalf("password not masked in the input bar: %q", s)
+	}
+	for _, c := range []struct {
+		line string
+		want int
+	}{{"/join #x pw", 9}, {"/j #x pw", 6}, {"/join #x ", 9}, {"/join #x", 8}, {"/joiner #x pw", 13}, {"hello a b", 9}} {
+		if n := joinPasswordStart([]byte(c.line)); n != c.want {
+			t.Fatalf("joinPasswordStart(%q) = %d, want %d", c.line, n, c.want)
+		}
+	}
+	ui.active = false
 }

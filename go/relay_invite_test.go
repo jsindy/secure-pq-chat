@@ -131,7 +131,7 @@ func TestRelayInviteWithRoomKey(t *testing.T) {
 	for _, s := range badInputs {
 		gInv, gRK, gHas, gErr := parseRelayInviteWithRoomKey(s, now)
 		if gErr == nil || gHas || gRK != ([relayRoomKeyBytes]byte{}) || gInv != (relayInvite{}) {
-			t.Fatalf("malformed room-key invite accepted: %q", s)
+			t.Fatalf("malformed server-key invite accepted: %q", s)
 		}
 	}
 }

@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	"golang.org/x/crypto/argon2"
 )
 
 const (
@@ -77,6 +79,8 @@ var (
 	domChanMsgAAD     = []byte("tc4-chan-msg\x00")
 	domChanIDPrefix   = []byte("tc4-chan\x00")
 	domChanKey        = []byte("tc4-chan-key\x01")
+	domChanPwID       = []byte("tc4-chan-pw-id\x01")
+	domChanPwMsg      = []byte("tc4-chan-pw-msg\x01")
 )
 
 func computeChannelIDWithKey(name string, roomKey *[32]byte) [e2eeChanIDLen]byte {
@@ -99,6 +103,40 @@ func computeChannelIDWithKey(name string, roomKey *[32]byte) [e2eeChanIDLen]byte
 	copy(out[:], sum[:e2eeChanIDLen])
 	zeroBytes(sum[:])
 	return out
+}
+
+// deriveChannelPassword maps a channel password to its own channel ID and a key
+// that is mixed into every message key. The host relays opaque IDs and cannot
+// check passwords, so knowing the ID (or receiving Sender Keys) must not be
+// enough to read or post. The slow KDF limits offline guessing by server members.
+func deriveChannelPassword(name string, password []byte, roomKey *[32]byte) (cid [e2eeChanIDLen]byte, pwKey [32]byte) {
+	salt := computeChannelIDWithKey(name, roomKey)
+	raw := argon2.IDKey(password, salt[:], 3, 64*1024, 1, 32)
+	var root [32]byte
+	copy(root[:], raw)
+	zeroBytes(raw)
+	// Bind the ID to the server key so the blind host cannot test guesses against it.
+	idMsg := make([]byte, len(domChanPwID)+32)
+	copy(idMsg, domChanPwID)
+	if roomKey != nil {
+		copy(idMsg[len(domChanPwID):], roomKey[:])
+	}
+	sum := e2eeHMAC(root, idMsg)
+	copy(cid[:], sum[:])
+	pwKey = e2eeHMAC(root, domChanPwMsg)
+	zeroBytes(idMsg)
+	zeroBytes(sum[:])
+	zeroBytes(root[:])
+	return cid, pwKey
+}
+
+// mixChannelPassword replaces msgKey with HMAC(pwKey, msgKey) in password channels.
+func mixChannelPassword(msgKey, pwKey *[32]byte) {
+	if pwKey != nil {
+		mixed := e2eeHMAC(*pwKey, msgKey[:])
+		*msgKey = mixed
+		zeroBytes(mixed[:])
+	}
 }
 
 func computeChannelID(name string) [e2eeChanIDLen]byte {
@@ -790,7 +828,7 @@ func (p *pairSession) finishAck(body []byte, roomKey *[32]byte) ([]byte, error) 
 			zeroBytes(rx[:])
 			zeroBytes(th2[:])
 			p.Clear()
-			return nil, errors.New("PAIR_ACK room-key proof mismatch")
+			return nil, errors.New("PAIR_ACK server-key proof mismatch")
 		}
 		proofInit := computeRKConfirmProof(prk, p.localPeerID, p.peerID, th2, p.pendingInitNonce)
 		confirm = make([]byte, e2eePairConfirmRKLen)
@@ -848,7 +886,7 @@ func (p *pairSession) finishConfirm(body []byte, roomKey *[32]byte) error {
 		zeroBytes(wantProof[:])
 		if !match {
 			p.Clear()
-			return errors.New("PAIR_CONFIRM room-key proof mismatch")
+			return errors.New("PAIR_CONFIRM server-key proof mismatch")
 		}
 	}
 	p.txChain = p.pendingTX
@@ -972,7 +1010,7 @@ func buildChanMsgAAD(chanID [e2eeChanIDLen]byte, srcID [e2eePeerIDLen]byte, keyI
 	return aad
 }
 
-func (sc *senderChain) Encrypt(chanID [e2eeChanIDLen]byte, srcID [e2eePeerIDLen]byte, nick, text string) (keyID uint32, seq uint64, ct []byte, err error) {
+func (sc *senderChain) Encrypt(chanID [e2eeChanIDLen]byte, srcID [e2eePeerIDLen]byte, nick, text string, pwKey *[32]byte) (keyID uint32, seq uint64, ct []byte, err error) {
 	if !sc.active || sc.seq == 0 || sc.seq == math.MaxUint64 {
 		return 0, 0, nil, errors.New("sender chain inactive")
 	}
@@ -989,6 +1027,7 @@ func (sc *senderChain) Encrypt(chanID [e2eeChanIDLen]byte, srcID [e2eePeerIDLen]
 	keyID = sc.keyID
 	msgKey, nextChain := ratchetStep(sc.chain)
 	defer zeroBytes(msgKey[:])
+	mixChannelPassword(&msgKey, pwKey)
 	aad := buildChanMsgAAD(chanID, srcID, keyID, seq)
 	ct, err = e2eeSealGCM(msgKey, seq, aad[:], pt)
 	if err != nil {
@@ -1001,7 +1040,7 @@ func (sc *senderChain) Encrypt(chanID [e2eeChanIDLen]byte, srcID [e2eePeerIDLen]
 	return keyID, seq, ct, nil
 }
 
-func (sc *senderChain) Decrypt(chanID [e2eeChanIDLen]byte, srcID [e2eePeerIDLen]byte, keyID uint32, seq uint64, ct []byte) (nick, text string, err error) {
+func (sc *senderChain) Decrypt(chanID [e2eeChanIDLen]byte, srcID [e2eePeerIDLen]byte, keyID uint32, seq uint64, ct []byte, pwKey *[32]byte) (nick, text string, err error) {
 	if !sc.active || keyID != sc.keyID {
 		return "", "", errors.New("unknown sender key ID")
 	}
@@ -1021,6 +1060,7 @@ func (sc *senderChain) Decrypt(chanID [e2eeChanIDLen]byte, srcID [e2eePeerIDLen]
 		}
 	}
 	defer zeroBytes(msgKey[:])
+	mixChannelPassword(&msgKey, pwKey)
 	aad := buildChanMsgAAD(chanID, srcID, keyID, seq)
 	pt, err := e2eeOpenGCM(msgKey, seq, aad[:], ct)
 	if err != nil {

@@ -91,7 +91,7 @@ func relayReadInvite(ctx context.Context, path string) (relayInvite, []byte, [re
 			lastErr = perr
 		}
 		if attempt < 3 {
-			fmt.Fprintf(os.Stderr, "invalid or expired invite (expected tc4. token or tc4.<invite>#<room_key>) - try again (%d left)\n", 3-attempt)
+			fmt.Fprintf(os.Stderr, "invalid or expired invite (expected tc4. token or tc4.<invite>#<server_key>) - try again (%d left)\n", 3-attempt)
 		}
 	}
 	return relayInvite{}, nil, [relayRoomKeyBytes]byte{}, false, lastErr
@@ -106,7 +106,7 @@ func relayPromptRoomKey(ctx context.Context) ([relayRoomKeyBytes]byte, bool, boo
 		if ctx.Err() != nil {
 			return rk, false, false, ctx.Err()
 		}
-		fmt.Fprint(os.Stderr, "Room key? [Enter = generate new, 'none' = manual /verify]: ")
+		fmt.Fprint(os.Stderr, "Server key? [Enter = generate new, 'none' = manual /verify]: ")
 		var line [128]byte
 		n := 0
 		overflow := false
@@ -134,7 +134,7 @@ func relayPromptRoomKey(ctx context.Context) ([relayRoomKeyBytes]byte, bool, boo
 		zeroBytes(line[:])
 		if overflow {
 			if attempt < 3 {
-				fmt.Fprintf(os.Stderr, "invalid choice (press Enter for new room key, or type 'none') - try again (%d left)\n", 3-attempt)
+				fmt.Fprintf(os.Stderr, "invalid choice (press Enter for new server key, or type 'none') - try again (%d left)\n", 3-attempt)
 			}
 			continue
 		}
@@ -152,10 +152,10 @@ func relayPromptRoomKey(ctx context.Context) ([relayRoomKeyBytes]byte, bool, boo
 			return parsed, true, false, nil
 		}
 		if attempt < 3 {
-			fmt.Fprintf(os.Stderr, "invalid choice (press Enter for new room key, or type 'none') - try again (%d left)\n", 3-attempt)
+			fmt.Fprintf(os.Stderr, "invalid choice (press Enter for new server key, or type 'none') - try again (%d left)\n", 3-attempt)
 		}
 	}
-	return [relayRoomKeyBytes]byte{}, false, false, errors.New("invalid room key selection")
+	return [relayRoomKeyBytes]byte{}, false, false, errors.New("invalid server key selection")
 }
 
 func relayReadCA(path string) (*tls.Config, error) {
@@ -178,8 +178,8 @@ func relayReadCA(path string) (*tls.Config, error) {
 func runRelayCommand(args []string) error {
 	host := args[0] == "host"
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	passwordPath := fs.String("password-file", "", "optional 0600 file containing room join password (host: enables password; join: used if room requires one)")
-	requirePassword := fs.Bool("require-password", false, "host: require a room join password in addition to the tc4. invite")
+	passwordPath := fs.String("password-file", "", "optional 0600 file containing server password (host: enables password; join: used if the server requires one)")
+	requirePassword := fs.Bool("require-password", false, "host: require a server password in addition to the tc4. invite")
 	relayMap := fs.String("relay-map", defaultDERPMapURL, "trusted HTTPS relay map")
 	relayCA := fs.String("relay-ca-file", "", "optional relay/map trusted CA PEM")
 	region := fs.Uint("region", 301, "host relay region from trusted map")
@@ -188,18 +188,19 @@ func runRelayCommand(args []string) error {
 	invitePath := fs.String("invite-file", "", "client invite copied to private 0600 file (default: hidden prompt)")
 	nickFlag := fs.String("nick", "", "client display nickname (required; never derived from OS username)")
 	channelFlag := fs.String("channel", "", "client channel to open on startup, with or without '#' (#general stays open)")
+	channelPwPath := fs.String("channel-password-file", "", "optional 0600 file containing the password for --channel")
 	identityPath := fs.String("identity-file", "", "optional 0600 Ed25519 identity seed file (default: ephemeral in memory)")
 	trustedPath := fs.String("trusted-peers", "", "optional 0600 file of preverified Ed25519 peer public keys")
 	sessionFile := fs.String("session-file", "", "optional 0600 file to save/resume client join settings (never saves password)")
 	stateFile := fs.String("state-file", "", "optional 0600 file to save/resume host identity & invite (never saves password)")
-	persistent := fs.Bool("persistent", false, "host: never-expiring room whose tc4. invite is reused on every start (requires --state-file)")
+	persistent := fs.Bool("persistent", false, "host: never-expiring server whose tc4. invite is reused on every start (requires --state-file)")
 	noSave := fs.Bool("no-save", false, "do not load or save session/host state files")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || *region < 1 || *region > 65535 ||
-		host && (*invitePath != "" || *nickFlag != "" || *identityPath != "" || *trustedPath != "" || *sessionFile != "" || *channelFlag != "") ||
+		host && (*invitePath != "" || *nickFlag != "" || *identityPath != "" || *trustedPath != "" || *sessionFile != "" || *channelFlag != "" || *channelPwPath != "") ||
 		!host && (*stateFile != "" || *requirePassword || *persistent) {
 		return errors.New("invalid relay command arguments")
 	}
@@ -215,6 +216,20 @@ func runRelayCommand(args []string) error {
 		startChannel = "#" + strings.TrimPrefix(*channelFlag, "#")
 		if !validChannelName(startChannel) {
 			return errors.New("invalid --channel (use #name, 2-32 chars [a-z0-9._-])")
+		}
+	}
+	var channelPassword []byte
+	defer func() { zeroBytes(channelPassword) }()
+	if *channelPwPath != "" {
+		if startChannel == "" {
+			return errors.New("--channel-password-file requires --channel")
+		}
+		var perr error
+		if channelPassword, perr = readProtectedSecretFile(*channelPwPath, maxPasswordBytes); perr != nil {
+			return perr
+		}
+		if perr = checkChannelPassword(startChannel, channelPassword); perr != nil {
+			return perr
 		}
 	}
 
@@ -279,12 +294,12 @@ func runRelayCommand(args []string) error {
 			} else if *persistent {
 				// Never replace an unusable persistent identity with a new invite.
 				if _, lerr := os.Lstat(hostStatePath); !errors.Is(lerr, os.ErrNotExist) {
-					return fmt.Errorf("cannot resume persistent room from existing --state-file: %w", serr)
+					return fmt.Errorf("cannot resume persistent server from existing --state-file: %w", serr)
 				}
 			}
 			if *persistent && len(hostEntries) > 0 && !hostEntries[0].State.Persistent {
 				hostEntries[0].Clear()
-				return errors.New("--state-file holds an expiring room; use a new path for --persistent")
+				return errors.New("--state-file holds an expiring server; use a new path for --persistent")
 			}
 		} else if hostSessionsDir != "" {
 			legacy, _ := defaultSessionPath("host-session")
@@ -316,14 +331,14 @@ func runRelayCommand(args []string) error {
 					for _, e := range hostEntries {
 						e.Clear()
 					}
-					return errors.New("cannot add a room password to a passwordless saved host session (start a new room instead)")
+					return errors.New("cannot add a server password to a passwordless saved host session (start a new server instead)")
 				}
 				cfg, pin, lerr := loadRelayTLSHost(saved.TLSEd25519Seed, saved.TLSCertDER, now)
 				if lerr != nil && *persistent {
 					saved.Clear()
-					return fmt.Errorf("cannot resume persistent room: %w", lerr)
+					return fmt.Errorf("cannot resume persistent server: %w", lerr)
 				} else if lerr != nil {
-					fmt.Fprintf(os.Stderr, "warning: could not resume saved host TLS state (%v); starting new room\n", lerr)
+					fmt.Fprintf(os.Stderr, "warning: could not resume saved host TLS state (%v); starting new server\n", lerr)
 				} else {
 					inv.Region = saved.Region
 					inv.Expires = saved.Expires
@@ -355,7 +370,7 @@ func runRelayCommand(args []string) error {
 					// Update saved_at so resumed room moves to #1 next time.
 					saved.SavedAt = uint64(now.Unix())
 					_ = saveHostStateFile(hostStatePath, saved)
-					fmt.Fprintf(os.Stderr, "resuming saved host session (room %s, region %d, %s)\n",
+					fmt.Fprintf(os.Stderr, "resuming saved host session (server %s, region %d, %s)\n",
 						roomTagFromPin(pin), inv.Region, formatExpiry(inv.Expires, now))
 				}
 			}
@@ -411,7 +426,7 @@ func runRelayCommand(args []string) error {
 			zeroBytes(tlsSeed[:])
 		}
 		if inv.Persistent() && !hostRequirePassword {
-			fmt.Fprintln(os.Stderr, "warning: persistent room without a password - anyone who obtains this invite can join until you replace the room")
+			fmt.Fprintln(os.Stderr, "warning: persistent server without a password - anyone who obtains this invite can join until you replace the server")
 		}
 	} else {
 		if !*noSave {
@@ -533,13 +548,13 @@ func runRelayCommand(args []string) error {
 	var pw []byte
 	needPassword := (host && hostRequirePassword) || (!host && inv.RequirePassword())
 	if needPassword {
-		pw, err = relayReadPassword(ctx, *passwordPath, "Room join password (hidden): ", "room join password", minJoinPasswordBytes)
+		pw, err = relayReadPassword(ctx, *passwordPath, "Server password (hidden): ", "server password", minJoinPasswordBytes)
 		if err != nil {
 			return err
 		}
 		defer zeroBytes(pw)
 	} else if !host && *passwordPath != "" {
-		fmt.Fprintln(os.Stderr, "note: room does not require a password; ignoring --password-file")
+		fmt.Fprintln(os.Stderr, "note: server does not require a password; ignoring --password-file")
 	}
 
 	outer, err = relayReadCA(*relayCA)
@@ -798,5 +813,5 @@ func runRelayCommand(args []string) error {
 	if hasRoomKey {
 		rkPtr = &roomKey
 	}
-	return runRelayRoomClientWithP2P(ctx, initialConn, dialClient, inv.Expires, nick, pw, localID, trustedPeers, rkPtr, bareInvite, generatedRoomKey, startChannel, onAuthed, os.Stdin, os.Stdout, inv.HostKey)
+	return runRelayRoomClientWithP2P(ctx, initialConn, dialClient, inv.Expires, nick, pw, localID, trustedPeers, rkPtr, bareInvite, generatedRoomKey, startChannel, channelPassword, onAuthed, os.Stdin, os.Stdout, inv.HostKey)
 }

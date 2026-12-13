@@ -42,6 +42,8 @@ typedef struct {
     int need_rotate;
     char name[TC_CHAN_NAME_MAX + 8u];
     uint8_t chan_id[TC_CHAN_ID_LEN];
+    int has_pw;
+    uint8_t pw_key[32];
     uint8_t peer_id[TC_PEER_ID_LEN];
     tc_sender_chain my_chain;
     tc_tui_line lines[TC_TAB_LINES];
@@ -151,7 +153,11 @@ void tc_ui_set_transport(tc_client_ui *ui, int is_p2p);
 void tc_ui_print_sys_tab(tc_client_ui *ui, size_t tab_idx, const char *msg);
 void tc_ui_print_sys(tc_client_ui *ui, const char *msg);
 
-int tc_ui_join_channel(tc_client_ui *ui, const char *name);
+#define TC_CHAN_PW_ERROR "channel password must be 16-256 bytes, and #general cannot have one"
+int tc_valid_channel_password(const char *channel, const uint8_t *pw, size_t pw_len);
+/* Opens (or switches to) a channel. pw_len > 0 selects the separate password-protected channel
+ * of that name. Returns -1 for an invalid name and -2 for an unusable password. */
+int tc_ui_join_channel(tc_client_ui *ui, const char *name, const uint8_t *pw, size_t pw_len);
 void tc_ui_on_peer_join(tc_client_ui *ui, const uint8_t *body, size_t len);
 void tc_ui_on_peer_leave(tc_client_ui *ui, const uint8_t *body, size_t len);
 void tc_ui_on_pair_hs(tc_client_ui *ui, const uint8_t *body, size_t len);

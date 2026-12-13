@@ -204,6 +204,21 @@ int main(void) {
     feed(ui, "\x04", &stop, &eof);
     assert(eof == 1);
 
+    /* Channel passwords typed with /join never enter input history */
+    size_t hist_before = ui->hist_count;
+    feed(ui, "\x15/join #agent correct horse battery\r", &stop, &eof);
+    assert(ui->hist_count == hist_before && ui->inlen == 0u);
+    assert(ui->cur_tab == 1u && ui->tabs[1].has_pw && strcmp(ui->tabs[1].name, "#agent") == 0);
+    uint8_t first_cid[TC_CHAN_ID_LEN];
+    memcpy(first_cid, ui->tabs[1].chan_id, TC_CHAN_ID_LEN);
+    const uint8_t other_pw[] = "another password here";
+    assert(tc_ui_join_channel(ui, "#agent", other_pw, sizeof(other_pw) - 1u) == 0);
+    assert(memcmp(first_cid, ui->tabs[1].chan_id, TC_CHAN_ID_LEN) == 0 && !ui->tabs[2].used);
+    assert(tc_ui_join_channel(ui, "#other", other_pw, 15u) == -2 && !ui->tabs[2].used);
+    assert(tc_ui_join_channel(ui, "#general", other_pw, sizeof(other_pw) - 1u) == -2);
+    feed(ui, "/part #agent\r", &stop, &eof);
+    assert(!ui->tabs[1].used && sodium_is_zero(ui->tabs[1].pw_key, 32u) && ui->cur_tab == 0u);
+
     tc_ui_cleanup(ui);
     free(ui);
 
@@ -231,6 +246,31 @@ int main(void) {
     assert(memcmp(cid0, cid1, TC_CHAN_ID_LEN) != 0);
     assert(memcmp(cid1, cid2, TC_CHAN_ID_LEN) == 0);
     assert(memcmp(cid1, cid3, TC_CHAN_ID_LEN) != 0);
+
+    /* Channel password: shared Go/C vector; holding the Sender Key is not enough without the password */
+    {
+        const char *pw = "correct horse battery staple";
+        uint8_t pcid[TC_CHAN_ID_LEN], pkey[32], got[TC_CHAN_ID_LEN + 32u];
+        char hex[2u * sizeof(got) + 1u];
+        assert(tc_derive_channel_password("#Agent", (const uint8_t *)pw, strlen(pw), rk, pcid, pkey) == 0);
+        memcpy(got, pcid, sizeof(pcid));
+        memcpy(got + sizeof(pcid), pkey, sizeof(pkey));
+        sodium_bin2hex(hex, sizeof(hex), got, sizeof(got));
+        assert(strcmp(hex, "f62109b7dd645c6f755be58c514561d2ebac2639a4b2bc7bfda5265167f8d20676eb06ded4411fff7170ee62b2a26d4c") == 0);
+        tc_sender_chain tx = {0}, snoop, rx;
+        assert(tc_sender_chain_rotate(&tx) == 0);
+        snoop = tx; rx = tx;
+        uint8_t ct[2048], src[TC_PEER_ID_LEN] = {1};
+        char nick[TC_NICK_MAX + 1u], text[TC_MSG_MAX + 1u];
+        uint32_t kid = 0; uint64_t seq = 0; size_t ctl = 0, nl = 0, tl = 0;
+        assert(tc_sender_chain_encrypt(&tx, pcid, src, "alice", 5u, "secret", 6u, &kid, &seq, ct, sizeof(ct), &ctl, pkey) == 0);
+        assert(tc_sender_chain_decrypt(&snoop, pcid, src, kid, seq, ct, ctl, nick, &nl, text, sizeof(text), &tl, NULL) != 0);
+        assert(tc_sender_chain_decrypt(&rx, pcid, src, kid, seq, ct, ctl, nick, &nl, text, sizeof(text), &tl, pkey) == 0);
+        assert(strcmp(text, "secret") == 0);
+        rx = snoop;
+        assert(tc_sender_chain_encrypt(&snoop, pcid, src, "mal", 3u, "injected", 8u, &kid, &seq, ct, sizeof(ct), &ctl, NULL) == 0);
+        assert(tc_sender_chain_decrypt(&rx, pcid, src, kid, seq, ct, ctl, nick, &nl, text, sizeof(text), &tl, pkey) != 0);
+    }
 
     tc_pair_session sa, sb, sw;
     memset(&sa, 0, sizeof(sa)); memset(&sb, 0, sizeof(sb)); memset(&sw, 0, sizeof(sw));

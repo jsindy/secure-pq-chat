@@ -662,9 +662,9 @@ void tc_format_client_session_line(const tc_saved_client_entry *e, uint64_t now,
     tc_room_tag_from_pin(e->inv.host_cert_pin, tag);
     tc_format_expiry(e->inv.expires, now, exp_str, sizeof(exp_str));
     const char *mode = e->has_room_key
-        ? ((e->inv.flags & TC_INVITE_FLAG_PASSWORD) ? "room-key, password" : "room-key")
+        ? ((e->inv.flags & TC_INVITE_FLAG_PASSWORD) ? "server-key, password" : "server-key")
         : ((e->inv.flags & TC_INVITE_FLAG_PASSWORD) ? "manual /verify, password" : "manual /verify");
-    (void)snprintf(out, out_cap, "room %s | nick=%s | region=%u | %s | %s",
+    (void)snprintf(out, out_cap, "server %s | nick=%s | region=%u | %s | %s",
                    tag, e->session.nick, (unsigned)e->inv.region, mode, exp_str);
 }
 
@@ -674,6 +674,6 @@ void tc_format_host_session_line(const tc_saved_host_entry *e, uint64_t now, cha
     tc_room_tag_from_pin(e->pin, tag);
     tc_format_expiry(e->state.expires, now, exp_str, sizeof(exp_str));
     const char *pw_str = e->state.require_password ? "password" : "no password";
-    (void)snprintf(out, out_cap, "room %s | region=%u | %s | %s",
+    (void)snprintf(out, out_cap, "server %s | region=%u | %s | %s",
                    tag, (unsigned)e->state.region, pw_str, exp_str);
 }

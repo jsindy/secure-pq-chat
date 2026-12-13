@@ -60,6 +60,26 @@ int tc_valid_channel_name(const char *s, size_t n) {
     return 1;
 }
 
+int tc_valid_channel_password(const char *channel, const uint8_t *pw, size_t pw_len) {
+    if (!channel || !pw || strcasecmp(channel, "#general") == 0 || pw_len < TC_CHAN_PW_MIN || pw_len > TC_CHAN_PW_MAX) return 0;
+    for (size_t i = 0; i < pw_len; i++) {
+        if (pw[i] == 0 || pw[i] == '\r' || pw[i] == '\n') return 0;
+    }
+    return 1;
+}
+
+/* Where the password begins in "/join <#channel> <password>", or n if there is none,
+ * so it can be masked and kept out of input history. */
+static size_t join_password_start(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && s[i] != ' ') i++;
+    if (i == n || !((i == 5u && memcmp(s, "/join", 5u) == 0) || (i == 2u && memcmp(s, "/j", 2u) == 0))) return n;
+    while (i < n && s[i] == ' ') i++;
+    while (i < n && s[i] != ' ') i++;
+    while (i < n && s[i] == ' ') i++;
+    return i;
+}
+
 static int64_t ui_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -242,6 +262,13 @@ static int find_chan_tab(const tc_client_ui *ui, const uint8_t cid[TC_CHAN_ID_LE
     for (size_t i = 0; i < TC_MAX_TABS; i++) {
         if (ui->tabs[i].used && !ui->tabs[i].is_dm && memcmp(ui->tabs[i].chan_id, cid, TC_CHAN_ID_LEN) == 0)
             return (int)i;
+    }
+    return -1;
+}
+
+static int find_chan_tab_by_name(const tc_client_ui *ui, const char *name) {
+    for (size_t i = 0; i < TC_MAX_TABS; i++) {
+        if (ui->tabs[i].used && !ui->tabs[i].is_dm && strcasecmp(ui->tabs[i].name, name) == 0) return (int)i;
     }
     return -1;
 }
@@ -508,7 +535,12 @@ static void tui_append_input_bar(tc_client_ui *t, char *buf, size_t cap, size_t 
         end = next_utf8_pos(t->input, t->inlen, end);
         shown++;
     }
-    if (end > t->view_start) sb_append(buf, cap, len, t->input + t->view_start, end - t->view_start);
+    size_t mask_from = join_password_start(t->input, t->inlen);
+    size_t plain_end = end < mask_from ? end : mask_from;
+    if (plain_end > t->view_start) sb_append(buf, cap, len, t->input + t->view_start, plain_end - t->view_start);
+    for (size_t i = plain_end > t->view_start ? plain_end : t->view_start; i < end; i++) {
+        if (((uint8_t)t->input[i] & 0xc0u) != 0x80u) sb_append(buf, cap, len, "*", 1u); /* one per password character */
+    }
     size_t cur_col = prompt_cols + 1u + cols_before;
     if (cur_col > maxc) cur_col = maxc;
     sb_printf(buf, cap, len, "\033[%d;%zuH", t->rows - 1, cur_col);
@@ -967,8 +999,9 @@ static void send_sender_key(tc_client_ui *ui, tc_room_peer *p, const tc_tui_tab 
     if (!p || !tc_pair_can_channel(&p->pair) || !tab || !tab->used || tab->is_dm || !tab->my_chain.active || tab->need_rotate) return;
     int cidx = peer_chan_index(p, tab->chan_id);
     if (!p->got_hello && cidx >= 0 && p->sent_key_id[cidx] == tab->my_chain.key_id) return;
-    size_t nlen = strlen(tab->name);
-    if (nlen < 2u || nlen > TC_CHAN_NAME_MAX) return;
+    /* Password channels send no name: the recipient has not proven it knows the password. */
+    size_t nlen = tab->has_pw ? 0u : strlen(tab->name);
+    if (!tab->has_pw && (nlen < 2u || nlen > TC_CHAN_NAME_MAX)) return;
     uint8_t inner[1u + TC_CHAN_ID_LEN + 4u + 8u + 32u + 1u + TC_CHAN_NAME_MAX];
     size_t off = 0;
     inner[off++] = TC_INNER_SENDER_KEY;
@@ -1061,7 +1094,7 @@ static void on_pair_ready(tc_client_ui *ui, tc_room_peer *p) {
         char sas[20], msg[220];
         tc_format_sas(p->pair.sas, sas);
         (void)snprintf(msg, sizeof(msg),
-                       "peer %s connected [ROOM MEMBER] | SAS %s (channels unlocked; run /verify %s <SAS> to enable /dm)",
+                       "peer %s connected [SERVER MEMBER] | SAS %s (channels unlocked; run /verify %s <SAS> to enable /dm)",
                        p->short_id, sas, p->short_id);
         tc_ui_print_sys_tab(ui, 0, msg);
         send_peer_unlock_frames(ui, p);
@@ -1086,7 +1119,31 @@ static void rotate_channel_key(tc_client_ui *ui, tc_tui_tab *tab) {
     }
 }
 
-int tc_ui_join_channel(tc_client_ui *ui, const char *name) {
+static void format_invite(const tc_client_ui *ui, char *out, size_t cap) {
+    if (ui->has_room_key && ui->share_invite[0]) (void)snprintf(out, cap, "Share server invite: %s", ui->share_invite);
+    else if (ui->bare_invite[0]) (void)snprintf(out, cap, "Server invite (manual /verify mode): %s", ui->bare_invite);
+    else (void)snprintf(out, cap, "no server invite available");
+}
+
+/* Explains how to invite someone to a newly opened channel. The invite carries secrets,
+ * so it is shown only on a TTY, never in piped output. */
+static void announce_channel(tc_client_ui *ui, size_t idx) {
+    const tc_tui_tab *tab = &ui->tabs[idx];
+    char msg[TC_MSG_MAX + 1u];
+    if (tab->has_pw) {
+        (void)snprintf(msg, sizeof(msg), "%s is password-protected: only people who join with the same password are here (a different password opens a separate, empty channel)", tab->name);
+        tc_ui_print_sys_tab(ui, idx, msg);
+    }
+    if (!ui->active) return;
+    (void)snprintf(msg, sizeof(msg), "to invite someone, send them this server invite, then have them run: /join %s%s",
+                   tab->name, tab->has_pw ? " <channel password> (send the password separately)" : "");
+    tc_ui_print_sys_tab(ui, idx, msg);
+    format_invite(ui, msg, sizeof(msg));
+    tc_ui_print_sys_tab(ui, idx, msg);
+    OPENSSL_cleanse(msg, sizeof(msg));
+}
+
+int tc_ui_join_channel(tc_client_ui *ui, const char *name, const uint8_t *pw, size_t pw_len) {
     if (ui->disconnected) {
         tc_ui_print_sys(ui, "offline — waiting to reconnect (Ctrl-C to quit)");
         return 0;
@@ -1102,13 +1159,31 @@ int tc_ui_join_channel(tc_client_ui *ui, const char *name) {
     low[n] = '\0';
     if (!tc_valid_channel_name(low, n)) return -1;
 
-    uint8_t cid[TC_CHAN_ID_LEN];
+    uint8_t cid[TC_CHAN_ID_LEN], pw_key[32] = {0};
     ui_compute_chan_id(ui, low, cid);
-    int idx = open_chan_tab(ui, low, cid);
+    if (pw_len > 0 && (!tc_valid_channel_password(low, pw, pw_len) ||
+                       tc_derive_channel_password(low, pw, pw_len, ui_room_key(ui), cid, pw_key) != 0)) return -2;
+    int idx = find_chan_tab_by_name(ui, low);
+    int opened = idx < 0;
+    if (opened) {
+        idx = open_chan_tab(ui, low, cid);
+        if (idx >= 0) {
+            ui->tabs[idx].has_pw = pw_len > 0;
+            memcpy(ui->tabs[idx].pw_key, pw_key, sizeof(pw_key));
+        }
+    }
+    OPENSSL_cleanse(pw_key, sizeof(pw_key));
     if (idx < 0) {
         tc_ui_print_sys(ui, "max tabs open (use /part or /close first)");
         return 0;
     }
+    if (pw_len > 0 && memcmp(ui->tabs[idx].chan_id, cid, TC_CHAN_ID_LEN) != 0) {
+        char msg[160];
+        (void)snprintf(msg, sizeof(msg), "%s is already open with a different or no password (use /part %s first)", low, low);
+        tc_ui_print_sys(ui, msg);
+        return 0;
+    }
+    memcpy(cid, ui->tabs[idx].chan_id, TC_CHAN_ID_LEN);
     if (!ui->tabs[idx].my_chain.active) (void)tc_sender_chain_rotate(&ui->tabs[idx].my_chain);
     if (ui->send_fn) (void)ui->send_fn(ui->send_ctx, '+', cid, TC_CHAN_ID_LEN);
     for (size_t i = 0; i < TC_MAX_PEERS; i++) {
@@ -1117,16 +1192,13 @@ int tc_ui_join_channel(tc_client_ui *ui, const char *name) {
         }
     }
     if ((size_t)idx != ui->cur_tab) tui_switch_tab(ui, (size_t)idx);
+    if (opened) announce_channel(ui, (size_t)idx);
     return 0;
 }
 
 static void part_channel(tc_client_ui *ui, const char *name) {
     int idx = (int)ui->cur_tab;
-    if (name && *name) {
-        uint8_t cid[TC_CHAN_ID_LEN];
-        ui_compute_chan_id(ui, name, cid);
-        idx = find_chan_tab(ui, cid);
-    }
+    if (name && *name) idx = find_chan_tab_by_name(ui, name);
     if (idx <= 0 || !ui->tabs[idx].used || ui->tabs[idx].is_dm) {
         tc_ui_print_sys(ui, "cannot part #general (specify a joined #channel)");
         return;
@@ -1338,7 +1410,7 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
                 if (p->pair.id_verified) {
                     (void)snprintf(msg, sizeof(msg), "peer %s is %s", p->short_id, p->display_nick);
                 } else {
-                    (void)snprintf(msg, sizeof(msg), "peer %s is %s [ROOM MEMBER]", p->short_id, p->display_nick);
+                    (void)snprintf(msg, sizeof(msg), "peer %s is %s [SERVER MEMBER]", p->short_id, p->display_nick);
                 }
                 tc_ui_print_sys_tab(ui, 0, msg);
             }
@@ -1356,21 +1428,23 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
                 }
             }
         }
-    } else if (kind == TC_INNER_SENDER_KEY && dlen >= TC_CHAN_ID_LEN + 4u + 8u + 32u + 2u) {
+    } else if (kind == TC_INNER_SENDER_KEY && dlen >= TC_CHAN_ID_LEN + 4u + 8u + 32u + 1u) {
         const uint8_t *cid = data;
         uint32_t kid = get_be32(data + TC_CHAN_ID_LEN);
         uint64_t sseq = get_be64(data + TC_CHAN_ID_LEN + 4u);
         const uint8_t *ckey = data + TC_CHAN_ID_LEN + 12u;
         size_t nlen = data[TC_CHAN_ID_LEN + 44u];
-        if (sseq > 0 && sseq < UINT64_MAX && nlen >= 2u && nlen <= TC_CHAN_NAME_MAX &&
+        int idx = find_chan_tab(ui, cid);
+        if (idx >= 0 && sseq > 0 && sseq < UINT64_MAX && nlen <= TC_CHAN_NAME_MAX &&
             TC_CHAN_ID_LEN + 45u + nlen == dlen) {
             char cname[TC_CHAN_NAME_MAX + 1u];
             memcpy(cname, data + TC_CHAN_ID_LEN + 45u, nlen);
             cname[nlen] = '\0';
             uint8_t expect_cid[TC_CHAN_ID_LEN];
             ui_compute_chan_id(ui, cname, expect_cid);
-            if (tc_valid_channel_name(cname, nlen) && memcmp(expect_cid, cid, TC_CHAN_ID_LEN) == 0 &&
-                find_chan_tab(ui, cid) >= 0) {
+            int has_pw = ui->tabs[idx].has_pw;
+            if ((has_pw && nlen == 0) ||
+                (!has_pw && tc_valid_channel_name(cname, nlen) && memcmp(expect_cid, cid, TC_CHAN_ID_LEN) == 0)) {
                 tc_sender_chain *sc = peer_get_chan_key(p, cid, 1);
                 if (sc) {
                     tc_sender_chain_clear(sc);
@@ -1382,8 +1456,8 @@ void tc_ui_on_pair_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
             }
         }
     } else if (kind == TC_INNER_DM_OFFER) {
-        /* STRICT DM GATE: require full identity verification (id_verified), NOT merely [ROOM MEMBER].
-         * If a [ROOM MEMBER] peer requests a DM before we verified them, notify once and remember
+        /* STRICT DM GATE: require full identity verification (id_verified), NOT merely [SERVER MEMBER].
+         * If a [SERVER MEMBER] peer requests a DM before we verified them, notify once and remember
          * the pending offer so /verify immediately promotes it to /accept. */
         if (!tc_pair_can_dm(&p->pair)) {
             if (p->pair.room_verified && !p->pending_dm_offer) {
@@ -1532,7 +1606,8 @@ void tc_ui_on_chan_msg(tc_client_ui *ui, const uint8_t *body, size_t len) {
     char raw_nick[TC_NICK_MAX + 1u], raw_text[TC_MSG_MAX + 1u], clean[TC_MSG_MAX + 1u];
     size_t nlen = 0, tlen = 0;
     if (tc_sender_chain_decrypt(sc, cid, src, kid, seq, ct, ct_len,
-                                raw_nick, &nlen, raw_text, sizeof(raw_text), &tlen) != 0) {
+                                raw_nick, &nlen, raw_text, sizeof(raw_text), &tlen,
+                                ui->tabs[idx].has_pw ? ui->tabs[idx].pw_key : NULL) != 0) {
         return;
     }
     tc_sanitize_text((const uint8_t *)raw_text, tlen, clean, sizeof(clean));
@@ -1565,14 +1640,19 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
 
         if ((cmd_len == 5 && strncmp(buf, "/join", 5) == 0) ||
             (cmd_len == 2 && strncmp(buf, "/j", 2) == 0)) {
-            if (!arg) { tc_ui_print_sys(ui, "usage: /join <#channel>"); return; }
+            if (!arg) { tc_ui_print_sys(ui, "usage: /join <#channel> [password]"); return; }
             char ch[TC_CHAN_NAME_MAX + 2u];
             if (arg[0] == '#') (void)snprintf(ch, sizeof(ch), "%s", arg);
             else (void)snprintf(ch, sizeof(ch), "#%s", arg);
             char *sp = strchr(ch, ' ');
             if (sp) *sp = '\0';
-            if (tc_ui_join_channel(ui, ch) != 0)
-                tc_ui_print_sys(ui, "invalid channel name (use #name, 2-32 chars [a-z0-9._-])");
+            size_t pw_at = join_password_start(buf, len), pw_end = len;
+            while (pw_end > pw_at && buf[pw_end - 1u] == ' ') pw_end--;
+            int jrc = tc_ui_join_channel(ui, ch, (const uint8_t *)buf + pw_at, pw_end - pw_at);
+            OPENSSL_cleanse(ch, sizeof(ch)); /* may hold part of the password */
+            OPENSSL_cleanse(buf, sizeof(buf));
+            if (jrc == -2) tc_ui_print_sys(ui, TC_CHAN_PW_ERROR);
+            else if (jrc != 0) tc_ui_print_sys(ui, "invalid channel name (use #name, 2-32 chars [a-z0-9._-])");
             return;
         }
         if (cmd_len == 5 && strncmp(buf, "/part", 5) == 0) {
@@ -1594,6 +1674,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
                 if (ui->tabs[i].used && !ui->tabs[i].is_dm) {
                     if (!first) sb_str(msg, sizeof(msg), &pos, ", ");
                     sb_str(msg, sizeof(msg), &pos, ui->tabs[i].name);
+                    if (ui->tabs[i].has_pw) sb_str(msg, sizeof(msg), &pos, " (password)");
                     first = 0;
                 }
             }
@@ -1621,7 +1702,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
                     const char *nm = p->display_nick[0] ? p->display_nick : "(syncing nick)";
                     char sas[20];
                     tc_format_sas(p->pair.sas, sas);
-                    (void)snprintf(item, sizeof(item), "%s (%s) [ROOM MEMBER | SAS %s]", nm, p->short_id, sas);
+                    (void)snprintf(item, sizeof(item), "%s (%s) [SERVER MEMBER | SAS %s]", nm, p->short_id, sas);
                 } else if (p->pair.state == TC_PAIR_ST_READY) {
                     char sas[20];
                     tc_format_sas(p->pair.sas, sas);
@@ -1654,7 +1735,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             if (!p) { tc_ui_print_sys(ui, "unknown peer (use /users to list peers)"); return; }
             if (p->pair.state != TC_PAIR_ST_READY) { tc_ui_print_sys(ui, "peer handshake not yet complete"); return; }
             const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
-            const char *st = p->pair.id_verified ? "VERIFIED" : (p->pair.room_verified ? "ROOM MEMBER" : "UNVERIFIED");
+            const char *st = p->pair.id_verified ? "VERIFIED" : (p->pair.room_verified ? "SERVER MEMBER" : "UNVERIFIED");
             char sas[20];
             tc_format_sas(p->pair.sas, sas);
             (void)snprintf(msg, sizeof(msg), "%s (%s) [%s] | SAS %s", lbl, p->short_id, st, sas);
@@ -1663,13 +1744,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             return;
         }
         if (cmd_len == 7 && strncmp(buf, "/invite", 7) == 0) {
-            if (ui->has_room_key && ui->share_invite[0]) {
-                (void)snprintf(msg, sizeof(msg), "Share room invite: %s", ui->share_invite);
-            } else if (ui->bare_invite[0]) {
-                (void)snprintf(msg, sizeof(msg), "Room invite (manual /verify mode): %s", ui->bare_invite);
-            } else {
-                (void)snprintf(msg, sizeof(msg), "no room invite available");
-            }
+            format_invite(ui, msg, sizeof(msg));
             tc_ui_print_sys(ui, msg);
             OPENSSL_cleanse(msg, sizeof(msg));
             return;
@@ -1690,7 +1765,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             if (p->pair.id_verified) { tc_ui_print_sys(ui, "peer is already verified"); return; }
             if (!tc_verify_sas_input(p->pair.sas, code)) {
                 if (p->pair.room_verified) {
-                    tc_ui_print_sys(ui, "verification FAILED: code does not match transcript SAS (peer remains ROOM MEMBER)");
+                    tc_ui_print_sys(ui, "verification FAILED: code does not match transcript SAS (peer remains SERVER MEMBER)");
                 } else {
                     tc_ui_print_sys(ui, "verification FAILED: code does not match transcript SAS (peer remains UNVERIFIED)");
                 }
@@ -1716,7 +1791,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
                 const char *lbl = p->display_nick[0] ? p->display_nick : p->short_id;
                 if (p->pair.room_verified) {
                     (void)snprintf(msg, sizeof(msg),
-                                   "blocked: peer %s (%s) is [ROOM MEMBER] — verify first with /verify %s <SAS> to enable /dm",
+                                   "blocked: peer %s (%s) is [SERVER MEMBER] — verify first with /verify %s <SAS> to enable /dm",
                                    lbl, p->short_id, p->short_id);
                     tc_ui_print_sys(ui, msg);
                 } else {
@@ -1885,7 +1960,7 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
             return;
         }
         if (cmd_len == 5 && strncmp(buf, "/help", 5) == 0) {
-            tc_ui_print_sys(ui, "commands: /join <#chan>, /part [#chan], /channels, /users, /sas <peer>, /invite, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down");
+            tc_ui_print_sys(ui, "commands: /join <#chan> [password], /part [#chan], /channels, /users, /sas <peer>, /invite, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down");
             return;
         }
         tc_ui_print_sys(ui, "unknown command (try /help)");
@@ -1914,7 +1989,8 @@ void tc_ui_submit_line(tc_client_ui *ui, const char *line, size_t len) {
         if (tc_sender_chain_encrypt(&tab->my_chain, tab->chan_id, ui->my_peer_id,
                                     ui->nick, strlen(ui->nick), clean, clen,
                                     &kid, &seq,
-                                    pkt + TC_CHAN_ID_LEN + 12u, TC_MAX_BUCKET + TC_GCM_TAG_LEN, &ct_len) != 0) {
+                                    pkt + TC_CHAN_ID_LEN + 12u, TC_MAX_BUCKET + TC_GCM_TAG_LEN, &ct_len,
+                                    tab->has_pw ? tab->pw_key : NULL) != 0) {
             tc_ui_print_sys(ui, "failed to encrypt channel message");
             OPENSSL_cleanse(clean, sizeof(clean));
             OPENSSL_cleanse(buf, sizeof(buf));
@@ -2249,7 +2325,7 @@ void tc_ui_feed_tty(tc_client_ui *ui, const uint8_t *buf, size_t len, int *stop_
                 size_t l = ui->inlen;
                 memcpy(copy, ui->input, l);
                 copy[l] = '\0';
-                tui_push_history(ui, copy, l);
+                if (join_password_start(copy, l) == l) tui_push_history(ui, copy, l); /* never keep channel passwords */
                 OPENSSL_cleanse(ui->input, sizeof(ui->input));
                 ui->inlen = 0;
                 ui->cursor = 0;

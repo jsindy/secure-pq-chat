@@ -215,6 +215,6 @@ func TestSavedClientSessionAndHostState(t *testing.T) {
 		t.Fatal("corrupt session file should have been auto-pruned")
 	}
 	if entries[0].Inv.HostCertPin != inv2.HostCertPin || entries[1].Inv.HostCertPin != inv1.HostCertPin {
-		t.Fatal("multi-session room pin mismatch")
+		t.Fatal("multi-session server pin mismatch")
 	}
 }

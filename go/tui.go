@@ -98,11 +98,21 @@ type tuiTab struct {
 	needRotate bool
 	name       string
 	chanID     [e2eeChanIDLen]byte
+	hasPw      bool
+	pwKey      [32]byte
 	peerID     [e2eePeerIDLen]byte
 	myChain    senderChain
 	lines      [tuiTabLines]tuiLine
 	head       int
 	count      int
+}
+
+// passwordKey returns the channel-password key, or nil for an open channel.
+func (tab *tuiTab) passwordKey() *[32]byte {
+	if tab.hasPw {
+		return &tab.pwKey
+	}
+	return nil
 }
 
 type roomPeer struct {
@@ -441,10 +451,21 @@ func (t *ircTUI) OnReconnect(newPeerID [e2eePeerIDLen]byte, writeFrame func(fram
 	return t.flushFrames(frames)
 }
 
-func (t *ircTUI) JoinChannel(name string) error {
+// JoinChannel opens (or switches to) a channel. A non-empty password selects the
+// separate password-protected channel of that name.
+func (t *ircTUI) JoinChannel(name string, password []byte) error {
 	name = strings.ToLower(name)
 	if !validChannelName(name) {
 		return errors.New("invalid channel name")
+	}
+	cid := t.channelID(name)
+	var pwKey [32]byte
+	defer zeroBytes(pwKey[:])
+	if len(password) > 0 {
+		if err := checkChannelPassword(name, password); err != nil {
+			return err
+		}
+		cid, pwKey = deriveChannelPassword(name, password, t.roomKeyPtr())
 	}
 	var frames []outFrame
 
@@ -454,17 +475,23 @@ func (t *ircTUI) JoinChannel(name string) error {
 		t.PrintSys("offline — waiting to reconnect (Ctrl-C to quit)")
 		return nil
 	}
-	cid := t.channelID(name)
-	idx := t.findChanTabLocked(cid)
-	if idx < 0 {
+	idx := t.findChanTabByNameLocked(name)
+	opened := idx < 0
+	if opened {
 		idx = t.openChanTabLocked(name, cid)
 		if idx < 0 {
 			t.mu.Unlock()
 			t.PrintSys("max tabs open (use /part or /close first)")
 			return nil
 		}
+		t.tabs[idx].hasPw = len(password) > 0
+		t.tabs[idx].pwKey = pwKey
+	} else if len(password) > 0 && t.tabs[idx].chanID != cid {
+		t.mu.Unlock()
+		t.PrintSys(name + " is already open with a different or no password (use /part " + name + " first)")
+		return nil
 	} else {
-		t.tabs[idx].name = name
+		cid = t.tabs[idx].chanID
 	}
 	if !t.tabs[idx].myChain.active {
 		_ = t.tabs[idx].myChain.Rotate()
@@ -484,6 +511,9 @@ func (t *ircTUI) JoinChannel(name string) error {
 		if t.active {
 			t.fullRedrawLocked()
 		}
+	}
+	if opened {
+		t.announceChannelLocked(idx)
 	}
 	t.mu.Unlock()
 	return t.flushFrames(frames)
@@ -518,6 +548,34 @@ func (t *ircTUI) buildSyncReqFrameLocked(p *roomPeer) (outFrame, bool) {
 	return t.encodePairMsgLocked(p, []byte{innerSyncReq})
 }
 
+// announceChannelLocked explains how to invite someone to a newly opened channel.
+// The invite carries secrets, so it is shown only on a TTY, never in piped output.
+func (t *ircTUI) announceChannelLocked(idx int) {
+	now, tab := time.Now().Unix(), &t.tabs[idx]
+	if tab.hasPw {
+		t.appendTabMsgLocked(idx, now, "*", tab.name+" is password-protected: only people who join with the same password are here (a different password opens a separate, empty channel)")
+	}
+	if !t.active {
+		return
+	}
+	how := "to invite someone, send them this server invite, then have them run: /join " + tab.name
+	if tab.hasPw {
+		how += " <channel password> (send the password separately)"
+	}
+	t.appendTabMsgLocked(idx, now, "*", how)
+	t.appendTabMsgLocked(idx, now, "*", t.inviteLineLocked())
+}
+
+func (t *ircTUI) inviteLineLocked() string {
+	if t.hasRoomKey && len(t.shareInvite) > 0 {
+		return "Share server invite: " + string(t.shareInvite)
+	}
+	if len(t.bareInvite) > 0 {
+		return "Server invite (manual /verify mode): " + string(t.bareInvite)
+	}
+	return "no server invite available"
+}
+
 func (t *ircTUI) buildSenderKeyFrameLocked(p *roomPeer, tab *tuiTab) (outFrame, bool) {
 	if !p.pair.canChannel() || tab == nil || !tab.used || tab.isDM || !tab.myChain.active || tab.needRotate {
 		return outFrame{}, false
@@ -526,7 +584,12 @@ func (t *ircTUI) buildSenderKeyFrameLocked(p *roomPeer, tab *tuiTab) (outFrame, 
 		return outFrame{}, false
 	}
 	// kind(1) || chan_id(16) || key_id(4) || seq(8) || chain_key(32) || name_len(1) || name
-	inner := make([]byte, 1+e2eeChanIDLen+4+8+32+1+len(tab.name))
+	// Password channels send no name: the recipient has not proven it knows the password.
+	name := tab.name
+	if tab.hasPw {
+		name = ""
+	}
+	inner := make([]byte, 1+e2eeChanIDLen+4+8+32+1+len(name))
 	off := 0
 	inner[off] = innerSenderKey
 	off++
@@ -536,9 +599,9 @@ func (t *ircTUI) buildSenderKeyFrameLocked(p *roomPeer, tab *tuiTab) (outFrame, 
 	binary.BigEndian.PutUint64(inner[off:off+8], tab.myChain.seq)
 	off += 8
 	off += copy(inner[off:], tab.myChain.chain[:])
-	inner[off] = byte(len(tab.name))
+	inner[off] = byte(len(name))
 	off++
-	copy(inner[off:], tab.name)
+	copy(inner[off:], name)
 	f, ok := t.encodePairMsgLocked(p, inner)
 	zeroBytes(inner)
 	if ok {
@@ -579,7 +642,7 @@ func (t *ircTUI) onPairReadyLocked(p *roomPeer) []outFrame {
 	if t.hasRoomKey && p.pair.useRoomKey {
 		p.pair.roomVerified = true
 		t.appendTabMsgLocked(0, time.Now().Unix(), "*",
-			fmt.Sprintf("peer %s connected [ROOM MEMBER] | SAS %s (channels unlocked; run /verify %s <SAS> to enable /dm)",
+			fmt.Sprintf("peer %s connected [SERVER MEMBER] | SAS %s (channels unlocked; run /verify %s <SAS> to enable /dm)",
 				p.shortID, formatSASCode(p.pair.sas), p.shortID))
 		return t.sendPeerUnlockFramesLocked(p)
 	}
@@ -862,7 +925,7 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 					if p.pair.idVerified {
 						t.appendTabMsgLocked(0, time.Now().Unix(), "*", fmt.Sprintf("peer %s is %s", p.shortID, disp))
 					} else {
-						t.appendTabMsgLocked(0, time.Now().Unix(), "*", fmt.Sprintf("peer %s is %s [ROOM MEMBER]", p.shortID, disp))
+						t.appendTabMsgLocked(0, time.Now().Unix(), "*", fmt.Sprintf("peer %s is %s [SERVER MEMBER]", p.shortID, disp))
 					}
 				}
 				if t.active {
@@ -892,7 +955,7 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 
 	case innerSenderKey:
 		// chan_id(16) || key_id(4) || seq(8) || chain_key(32) || name_len(1) || name
-		if len(data) >= e2eeChanIDLen+4+8+32+2 {
+		if len(data) >= e2eeChanIDLen+4+8+32+1 {
 			var cid [e2eeChanIDLen]byte
 			copy(cid[:], data[:e2eeChanIDLen])
 			keyID := binary.BigEndian.Uint32(data[e2eeChanIDLen : e2eeChanIDLen+4])
@@ -900,9 +963,10 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 			var ckey [32]byte
 			copy(ckey[:], data[e2eeChanIDLen+12:e2eeChanIDLen+44])
 			nlen := int(data[e2eeChanIDLen+44])
-			if startSeq > 0 && startSeq < math.MaxUint64 && nlen >= 2 && nlen <= maxChannelBytes && e2eeChanIDLen+45+nlen == len(data) {
+			if idx := t.findChanTabLocked(cid); idx >= 0 && startSeq > 0 && startSeq < math.MaxUint64 && e2eeChanIDLen+45+nlen == len(data) {
 				cname := string(data[e2eeChanIDLen+45:])
-				if validChannelName(cname) && t.channelID(cname) == cid && t.findChanTabLocked(cid) >= 0 {
+				if (t.tabs[idx].hasPw && nlen == 0) ||
+					(!t.tabs[idx].hasPw && validChannelName(cname) && t.channelID(cname) == cid) {
 					sc := p.senderKeys[cid]
 					if sc == nil {
 						sc = &senderChain{}
@@ -920,8 +984,8 @@ func (t *ircTUI) HandlePairMsg(body []byte) {
 		}
 
 	case innerDMOffer:
-		// STRICT DM GATE: require full identity verification (idVerified), NOT merely [ROOM MEMBER].
-		// If a [ROOM MEMBER] peer requests a DM before we verified them, notify the user
+		// STRICT DM GATE: require full identity verification (idVerified), NOT merely [SERVER MEMBER].
+		// If a [SERVER MEMBER] peer requests a DM before we verified them, notify the user
 		// once and remember the pending offer so /verify immediately promotes it to /accept.
 		if !p.pair.canDM() {
 			if p.pair.roomVerified && !p.pendingDMOffer {
@@ -1156,7 +1220,7 @@ func (t *ircTUI) HandleChanMsg(body []byte) {
 	if sc == nil {
 		return
 	}
-	rawNick, rawText, err := sc.Decrypt(cid, srcID, keyID, seq, ct)
+	rawNick, rawText, err := sc.Decrypt(cid, srcID, keyID, seq, ct, t.tabs[idx].passwordKey())
 	if err != nil {
 		return
 	}
@@ -1212,6 +1276,14 @@ func (t *ircTUI) SubmitLineTarget(ln tuiSubmittedLine) error {
 }
 
 func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eePeerIDLen]byte) error {
+	// Split off a /join password before the line is copied into (unwipeable) strings.
+	var password []byte
+	if at := joinPasswordStart(raw); at < len(raw) {
+		password = append([]byte(nil), bytes.TrimRight(raw[at:], " ")...)
+		defer zeroBytes(password)
+		zeroBytes(raw[at:])
+		raw = raw[:at]
+	}
 	line := string(raw)
 	if len(line) == 0 {
 		return nil
@@ -1229,7 +1301,7 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 		switch cmd {
 		case "/join", "/j":
 			if len(fields) < 2 {
-				t.PrintSys("usage: /join <#channel>")
+				t.PrintSys("usage: /join <#channel> [password]")
 				return nil
 			}
 			ch := fields[1]
@@ -1240,7 +1312,13 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 				t.PrintSys("invalid channel name (use #name, 2-32 chars [a-z0-9._-])")
 				return nil
 			}
-			return t.JoinChannel(ch)
+			if len(password) > 0 {
+				if err := checkChannelPassword(ch, password); err != nil {
+					t.PrintSys(err.Error())
+					return nil
+				}
+			}
+			return t.JoinChannel(ch, password)
 
 		case "/part":
 			var targetName string
@@ -1257,7 +1335,11 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 			var list []string
 			for i := range t.tabs {
 				if t.tabs[i].used && !t.tabs[i].isDM {
-					list = append(list, t.tabs[i].name)
+					name := t.tabs[i].name
+					if t.tabs[i].hasPw {
+						name += " (password)"
+					}
+					list = append(list, name)
 				}
 			}
 			t.mu.Unlock()
@@ -1289,7 +1371,7 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 					}
 					items = append(items, item{
 						sortKey: "2" + strings.ToLower(name),
-						line:    fmt.Sprintf("%s (%s) [ROOM MEMBER | SAS %s]", name, p.shortID, formatSASCode(p.pair.sas)),
+						line:    fmt.Sprintf("%s (%s) [SERVER MEMBER | SAS %s]", name, p.shortID, formatSASCode(p.pair.sas)),
 					})
 				} else {
 					sas := "(handshaking)"
@@ -1352,7 +1434,7 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 			if p.pair.idVerified {
 				status = "VERIFIED"
 			} else if p.pair.roomVerified {
-				status = "ROOM MEMBER"
+				status = "SERVER MEMBER"
 			}
 			sasStr := formatSASCode(p.pair.sas)
 			sid := p.shortID
@@ -1362,14 +1444,7 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 
 		case "/invite":
 			t.mu.Lock()
-			var out string
-			if t.hasRoomKey && len(t.shareInvite) > 0 {
-				out = "Share room invite: " + string(t.shareInvite)
-			} else if len(t.bareInvite) > 0 {
-				out = "Room invite (manual /verify mode): " + string(t.bareInvite)
-			} else {
-				out = "no room invite available"
-			}
+			out := t.inviteLineLocked()
 			t.mu.Unlock()
 			t.PrintSys(out)
 			return nil
@@ -1402,7 +1477,7 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 			if !verifySASInput(p.pair.sas, code) {
 				remStatus := "UNVERIFIED"
 				if p.pair.roomVerified {
-					remStatus = "ROOM MEMBER"
+					remStatus = "SERVER MEMBER"
 				}
 				t.mu.Unlock()
 				t.PrintSys("verification FAILED: code does not match transcript SAS (peer remains " + remStatus + ")")
@@ -1438,7 +1513,7 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 				isRM := p.pair.roomVerified
 				t.mu.Unlock()
 				if isRM {
-					t.PrintSys(fmt.Sprintf("blocked: peer %s (%s) is [ROOM MEMBER] — verify first with /verify %s <SAS> to enable /dm", label, sid, sid))
+					t.PrintSys(fmt.Sprintf("blocked: peer %s (%s) is [SERVER MEMBER] — verify first with /verify %s <SAS> to enable /dm", label, sid, sid))
 				} else {
 					t.PrintSys("blocked: peer " + sid + " is UNVERIFIED — verify first with /verify")
 				}
@@ -1652,7 +1727,7 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 			return nil
 
 		case "/help":
-			t.PrintSys("commands: /join <#chan>, /part [#chan], /channels, /users, /sas <peer>, /invite, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down")
+			t.PrintSys("commands: /join <#chan> [password], /part [#chan], /channels, /users, /sas <peer>, /invite, /verify <#id> <SAS>, /dm <nick>, /accept [nick], /decline [nick], /close, /switch <tab>, /notify [auto|always|off] | tabs: Tab, Shift-Tab, ^N, ^P | edit: <-/->, Opt/Ctrl+<-/->, Home/End/^A/^E, Del, ^K, ^U, ^W, Up/Down")
 			return nil
 
 		default:
@@ -1684,7 +1759,7 @@ func (t *ircTUI) submitLineTargeted(raw []byte, expectDM bool, expectPeer [e2eeP
 		if tab.needRotate {
 			frames = append(frames, t.rotateChannelKeyLocked(tab)...)
 		}
-		keyID, seq, ct, err := tab.myChain.Encrypt(tab.chanID, t.myPeerID, t.nick, clean)
+		keyID, seq, ct, err := tab.myChain.Encrypt(tab.chanID, t.myPeerID, t.nick, clean, tab.passwordKey())
 		if err != nil {
 			t.mu.Unlock()
 			t.PrintSys("failed to encrypt channel message")
@@ -1746,7 +1821,7 @@ func (t *ircTUI) partChannel(name string) error {
 	t.mu.Lock()
 	idx := t.curTab
 	if name != "" {
-		idx = t.findChanTabLocked(t.channelID(name))
+		idx = t.findChanTabByNameLocked(name)
 	}
 	if idx <= 0 || !t.tabs[idx].used || t.tabs[idx].isDM {
 		t.mu.Unlock()
@@ -1778,6 +1853,15 @@ func (t *ircTUI) partChannel(name string) error {
 func (t *ircTUI) findChanTabLocked(cid [e2eeChanIDLen]byte) int {
 	for i := 0; i < tuiMaxTabs; i++ {
 		if t.tabs[i].used && !t.tabs[i].isDM && t.tabs[i].chanID == cid {
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *ircTUI) findChanTabByNameLocked(name string) int {
+	for i := range t.tabs {
+		if t.tabs[i].used && !t.tabs[i].isDM && strings.EqualFold(t.tabs[i].name, name) {
 			return i
 		}
 	}
@@ -2110,8 +2194,13 @@ func (t *ircTUI) appendInputBarLocked(b *bytes.Buffer) {
 		end = nextUTF8Pos(t.input, end)
 		shown++
 	}
-	if t.viewStart < end {
-		b.Write(t.input[t.viewStart:end])
+	maskFrom := joinPasswordStart(t.input)
+	for i := t.viewStart; i < end; i++ {
+		if i < maskFrom {
+			b.WriteByte(t.input[i])
+		} else if t.input[i]&0xc0 != 0x80 {
+			b.WriteByte('*') // one per character of a /join password
+		}
 	}
 	curCol := promptCols + 1 + colsBefore
 	if curCol > t.cols {
@@ -2224,6 +2313,7 @@ func (t *ircTUI) wipeTabLocked(idx int) {
 		tab.lines[i].stamp = 0
 	}
 	zeroBytes(tab.chanID[:])
+	zeroBytes(tab.pwKey[:])
 	zeroBytes(tab.peerID[:])
 	*tab = tuiTab{}
 }
@@ -2855,7 +2945,9 @@ func (t *ircTUI) feedTTYLocked(data []byte) (lines []tuiSubmittedLine, stop bool
 				if isDM {
 					peerID = t.tabs[t.curTab].peerID
 				}
-				t.pushHistoryLocked(cp)
+				if joinPasswordStart(cp) == len(cp) { // never keep channel passwords in history
+					t.pushHistoryLocked(cp)
+				}
 				zeroBytes(t.input)
 				t.input = t.input[:0]
 				t.cursor = 0

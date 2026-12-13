@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	cryptorand "crypto/rand"
@@ -74,6 +75,34 @@ func validChannelName(s string) bool {
 		}
 	}
 	return true
+}
+
+var errChannelPassword = errors.New("channel password must be 16-256 bytes, and #general cannot have one")
+
+func checkChannelPassword(channel string, password []byte) error {
+	if strings.EqualFold(channel, "#general") || validateSecretBytes(password, "channel password", minJoinPasswordBytes) != nil {
+		return errChannelPassword
+	}
+	return nil
+}
+
+// joinPasswordStart returns where the password begins in "/join <#channel> <password>",
+// or len(line) if there is none, so it can be masked and kept out of input history.
+func joinPasswordStart(line []byte) int {
+	i := bytes.IndexByte(line, ' ')
+	if i < 0 || (string(line[:i]) != "/join" && string(line[:i]) != "/j") {
+		return len(line)
+	}
+	for i < len(line) && line[i] == ' ' {
+		i++
+	}
+	for i < len(line) && line[i] != ' ' {
+		i++
+	}
+	for i < len(line) && line[i] == ' ' {
+		i++
+	}
+	return i
 }
 
 func clipUTF8(s string, maxBytes int) string {

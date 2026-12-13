@@ -109,6 +109,11 @@ typedef struct {
 
 void tc_compute_channel_id(const char *name, uint8_t out[TC_CHAN_ID_LEN]);
 void tc_compute_channel_id_keyed(const char *name, const uint8_t *room_key, uint8_t out[TC_CHAN_ID_LEN]);
+/* Maps a channel password to its own channel ID and a key mixed into every message key.
+ * The host relays opaque IDs and cannot check passwords, so knowing the ID (or receiving
+ * Sender Keys) must not be enough to read or post. Slow KDF limits offline guessing. */
+int tc_derive_channel_password(const char *name, const uint8_t *pw, size_t pw_len, const uint8_t *room_key,
+                               uint8_t cid_out[TC_CHAN_ID_LEN], uint8_t pw_key_out[32]);
 void tc_format_sas(const uint8_t sas[8], char out[20]);
 int tc_verify_sas_input(const uint8_t expected[8], const char *user_input);
 
@@ -154,6 +159,7 @@ int tc_pair_decrypt(tc_pair_session *p,
                     const uint8_t *ct, size_t ct_len,
                     uint8_t *inner_out, size_t inner_cap, size_t *inner_len_out);
 
+/* pw_key is the channel-password key, or NULL for an open channel. */
 void tc_sender_chain_clear(tc_sender_chain *sc);
 int tc_sender_chain_rotate(tc_sender_chain *sc);
 int tc_sender_chain_encrypt(tc_sender_chain *sc,
@@ -162,13 +168,15 @@ int tc_sender_chain_encrypt(tc_sender_chain *sc,
                             const char *nick, size_t nick_len,
                             const char *text, size_t text_len,
                             uint32_t *key_id_out, uint64_t *seq_out,
-                            uint8_t *ct_out, size_t ct_cap, size_t *ct_len_out);
+                            uint8_t *ct_out, size_t ct_cap, size_t *ct_len_out,
+                            const uint8_t *pw_key);
 int tc_sender_chain_decrypt(tc_sender_chain *sc,
                             const uint8_t chan_id[TC_CHAN_ID_LEN],
                             const uint8_t src_id[TC_PEER_ID_LEN],
                             uint32_t key_id, uint64_t seq,
                             const uint8_t *ct, size_t ct_len,
                             char *nick_out, size_t *nick_len_out,
-                            char *text_out, size_t text_cap, size_t *text_len_out);
+                            char *text_out, size_t text_cap, size_t *text_len_out,
+                            const uint8_t *pw_key);
 
 #endif /* TC_E2EE_H */

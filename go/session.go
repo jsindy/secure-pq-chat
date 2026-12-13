@@ -560,12 +560,12 @@ func listHostStates(dir, legacyFile string, now time.Time) []*savedHostEntry {
 func formatClientSessionLine(e *savedClientEntry, now time.Time) string {
 	mode := "manual /verify"
 	if e.HasRoomKey {
-		mode = "room-key"
+		mode = "server-key"
 	}
 	if e.Inv.RequirePassword() {
 		mode += ", password"
 	}
-	return fmt.Sprintf("room %s | nick=%s | region=%d | %s | %s",
+	return fmt.Sprintf("server %s | nick=%s | region=%d | %s | %s",
 		roomTagFromPin(e.Inv.HostCertPin), e.Session.Nick, e.Inv.Region, mode,
 		formatExpiry(e.Inv.Expires, now))
 }
@@ -575,7 +575,7 @@ func formatHostSessionLine(e *savedHostEntry, now time.Time) string {
 	if e.State.RequirePassword {
 		pwStr = "password"
 	}
-	return fmt.Sprintf("room %s | region=%d | %s | %s",
+	return fmt.Sprintf("server %s | region=%d | %s | %s",
 		roomTagFromPin(e.Pin), e.State.Region, pwStr,
 		formatExpiry(e.State.Expires, now))
 }
@@ -612,13 +612,13 @@ func promptSavedSessionPicker(ctx context.Context, isHost bool, lines []string, 
 		}
 		if len(items) == 1 {
 			if isHost {
-				fmt.Fprint(os.Stderr, "Resume saved host session or start new? [Enter = resume #1, 'n' = new room, 'd' = delete]: ")
+				fmt.Fprint(os.Stderr, "Resume saved host session or start new? [Enter = resume #1, 'n' = new server, 'd' = delete]: ")
 			} else {
 				fmt.Fprint(os.Stderr, "Join saved session or start new? [Enter = rejoin #1, 'n' = new, 'd' = delete]: ")
 			}
 		} else {
 			if isHost {
-				fmt.Fprintf(os.Stderr, "Select host session [1-%d, Enter = 1, 'n' = new room, 'd <num>' = delete, 'da' = delete all]: ", len(items))
+				fmt.Fprintf(os.Stderr, "Select host session [1-%d, Enter = 1, 'n' = new server, 'd <num>' = delete, 'da' = delete all]: ", len(items))
 			} else {
 				fmt.Fprintf(os.Stderr, "Select session [1-%d, Enter = 1, 'n' = new, 'd <num>' = delete, 'da' = delete all]: ", len(items))
 			}
